@@ -1,0 +1,13 @@
+# Gitleaks config for CI (.github/workflows/ci.yml): the default rules plus
+# the LTA DataMall AccountKey, which they don't know.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "lta-datamall-accountkey"
+description = "LTA DataMall AccountKey"
+regex = '''(?i)(?:accountkey|lta_account_key)["']?\s*[:=]\s*["']?([A-Za-z0-9+/]{20,}={0,2})'''
+secretGroup = 1
+# placeholders such as xxxxxxxxxxxxxxxxxxxxxx== have almost no entropy
+entropy = 3.5
+keywords = ["accountkey", "lta_account_key"]

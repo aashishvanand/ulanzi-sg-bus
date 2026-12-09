@@ -5,7 +5,7 @@ Data source: LTA DataMall's Bus Arrival API v3 (the source LTA operators'
 apps, including SMRT's, ultimately pull from), called directly with an
 AccountKey from .env. Falls back automatically to arrivelah2.busrouter.sg
 (a free, no-key proxy in front of the same API) if the direct call fails
-for any reason, including a malformed response.
+for any reason, including a malformed response, unless ARRIVELAH_FALLBACK=off.
 
 Target clocks come from CLOCKS in .env as comma-separated ip=kind pairs, e.g.
 CLOCKS=192.168.1.30=awtrix,192.168.1.31=awtrix_tc002. Each kind needs its own
@@ -14,7 +14,8 @@ push format:
                     DELETE /api/v1/apps/<name> to clear
   - awtrix_tc002 -> AWTRIX NG on a 52x16 Ulanzi TC002: same API, sent as a
                     full-panel `layout` (icon box + one text box per service)
-  - ulanzi_tc002 -> TC002 on stock Ulanzi firmware: POST /api/custom?name=<name>,
+  - ulanzi_tc002 -> TC002 on stock Ulanzi firmware (experimental, no longer
+                    tested on a live clock): POST /api/custom?name=<name>,
                     {} body to clear
 See README.md.
 """
@@ -65,11 +66,26 @@ _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 TC002_KINDS = ("awtrix_tc002", "ulanzi_tc002")
 TC002_MAX_SERVICES = 2  # the 16-px-high panel has two text lines
 
-# Failure handling (see run_once): how many failed fetches keep the last good
-# display before the clocks show "<service> ?", and how many consecutive empty
-# answers it takes to treat the stop as having no service and clear the clocks.
+# Failure handling (see next_frame): how many failed fetches show the last good
+# times in the stale color before the clocks show "<service> ?", and how many
+# consecutive empty answers it takes to treat the stop as having no service and
+# clear the clocks.
 STALE_AFTER_FAILURES = 2
 CLEAR_AFTER_EMPTY = 2
+
+# ETA display: "ARR" at ARRIVING_SECONDS or less, otherwise whole minutes
+# rounded UP, so the display never understates the wait (it only ages, i.e.
+# overstates it, between polls). Up to ARRIVALS_SHOWN arrivals per service.
+ARRIVING_SECONDS = 60
+ARRIVALS_SHOWN = 2
+
+# Line colors (#RRGGBB) for each display state. The TC001 shows one color for
+# its whole scrolling text, so it gets the "worst" state (see frame_color).
+COLOR_FRESH = "#FFFFFF"     # live times
+COLOR_SOONEST = "#00C853"   # the service that comes first (rows never reorder)
+COLOR_NO_DATA = "#9E9E9E"   # that service has no prediction: "102 --"
+COLOR_STALE = "#FFB300"     # last good times, the latest fetch failed
+COLOR_FAILED = "#FF1744"    # fetches keep failing: "102 ?"
 
 # Populated by configure() from the environment (.env) in main().
 CONFIG = {}
@@ -129,7 +145,7 @@ def in_quiet_hours(window, now):
 
 
 def _int_env(env, name, default):
-    raw = env.get(name, str(default)).strip()
+    raw = env.get(name, "").strip() or str(default)  # an empty NAME= line means the default
     try:
         value = int(raw)
     except ValueError:
@@ -139,18 +155,41 @@ def _int_env(env, name, default):
     return value
 
 
+def _bool_env(env, name, default):
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise SystemExit(f"{name}: expected on/off, got {raw!r}")
+
+
 def load_config(env):
     """Build and validate (CONFIG, CLOCKS) from an environment mapping."""
+    poll = _int_env(env, "POLL_SECONDS", 30)
     cfg = {
         "BUS_STOP_CODE": env.get("BUS_STOP_CODE", "64409").strip(),  # Blk 477A Upp Serangoon Rd
         "SERVICES": [s.strip() for s in env.get("SERVICES", "102,136").split(",") if s.strip()],
         "APP_NAME": env.get("APP_NAME", "sgbus").strip(),
-        "POLL_SECONDS": _int_env(env, "POLL_SECONDS", 30),
+        "POLL_SECONDS": poll,
         "AWTRIX_DURATION_MS": _int_env(env, "AWTRIX_DURATION_MS", 8000),
         "TC002_DURATION": _int_env(env, "TC002_DURATION", 10),  # seconds
+        # AWTRIX NG removes a pushed app this long after its last push, so the
+        # clocks blank instead of showing old times if this host dies.
+        "LIFETIME_SECONDS": _int_env(env, "LIFETIME_SECONDS", 5 * poll),
         "QUIET_HOURS": parse_quiet_hours(env.get("QUIET_HOURS", "")),
+        "ARRIVELAH_FALLBACK": _bool_env(env, "ARRIVELAH_FALLBACK", True),
         "LTA_ACCOUNT_KEY": (env.get("AccountKey") or "").strip() or None,
     }
+    if cfg["LIFETIME_SECONDS"] < 2 * poll:
+        raise SystemExit(
+            f"LIFETIME_SECONDS: must be at least 2 x POLL_SECONDS ({2 * poll}) so one slow poll "
+            f"doesn't blank the clocks, got {cfg['LIFETIME_SECONDS']}"
+        )
+    if not cfg["ARRIVELAH_FALLBACK"] and not cfg["LTA_ACCOUNT_KEY"]:
+        raise SystemExit("ARRIVELAH_FALLBACK=off needs an LTA AccountKey in .env (there'd be no data source)")
     if not _BUS_STOP_RE.match(cfg["BUS_STOP_CODE"]):
         raise SystemExit(f"BUS_STOP_CODE: expected 5 digits, got {cfg['BUS_STOP_CODE']!r}")
     if not cfg["SERVICES"]:
@@ -271,26 +310,26 @@ def _make_api_session():
 API = _make_api_session()
 
 
-def round_minutes(value):
+def round_half_up(value):
     """Round half up, as JavaScript's Math.round does (Python's round() rounds
     half to even), so this script and the n8n workflows agree at x.5."""
     return math.floor(value + 0.5)
 
 
-def minutes_until_ms(duration_ms):
-    # Only a finite JSON number is a duration (not a string, bool, Infinity or
-    # NaN), the same rule as the n8n workflows' Normalize Arrivelah node.
+def seconds_from_ms(duration_ms):
+    """arrivelah's duration_ms -> seconds (>= 0), or None.
+
+    Only a finite JSON number is a duration (not a string, bool, Infinity or
+    NaN), the same rule as the n8n workflows' Normalize Arrivelah node."""
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
         return None
     if not math.isfinite(duration_ms):
         return None
-    try:
-        return max(0, round_minutes(duration_ms / 60000))
-    except OverflowError:
-        return None
+    return max(0.0, duration_ms / 1000)
 
 
-def minutes_until_iso(iso_str, now=None):
+def seconds_until_iso(iso_str, now=None):
+    """LTA's EstimatedArrival -> seconds from now (>= 0), or None."""
     if not iso_str or not isinstance(iso_str, str):
         return None
     try:
@@ -299,42 +338,51 @@ def minutes_until_iso(iso_str, now=None):
         return None
     now = now or datetime.now(arrival.tzinfo)
     try:
-        return max(0, round_minutes((arrival - now).total_seconds() / 60))
+        return max(0.0, (arrival - now).total_seconds())
     except TypeError:  # naive vs aware mix
         return None
 
 
-def parse_lta(data):
-    """LTA BusArrival v3 JSON -> {service_no: minutes or None}."""
+def _sorted_etas(values):
+    """Valid ETAs, soonest first: if NextBus is missing, NextBus2 moves up."""
+    return sorted(v for v in values if v is not None)
+
+
+def parse_lta(data, now=None):
+    """LTA BusArrival v3 JSON -> {service_no: [seconds, ...] soonest first}."""
     services = data.get("Services") if isinstance(data, dict) else None
     if not isinstance(services, list):
         raise FetchError("LTA response has no Services list")
-    minutes_by_no = {}
+    etas_by_no = {}
     for svc in services:
         if not isinstance(svc, dict) or not svc.get("ServiceNo"):
             continue
-        next_bus = svc.get("NextBus")
-        iso = next_bus.get("EstimatedArrival") if isinstance(next_bus, dict) else None
-        minutes_by_no[str(svc["ServiceNo"])] = minutes_until_iso(iso)
-    return minutes_by_no
+        etas = []
+        for key in ("NextBus", "NextBus2", "NextBus3"):
+            bus = svc.get(key)
+            etas.append(seconds_until_iso(bus.get("EstimatedArrival") if isinstance(bus, dict) else None, now))
+        etas_by_no[str(svc["ServiceNo"])] = _sorted_etas(etas)
+    return etas_by_no
 
 
 def parse_arrivelah(data):
-    """arrivelah2 JSON -> {service_no: minutes or None}."""
+    """arrivelah2 JSON -> {service_no: [seconds, ...] soonest first}."""
     services = data.get("services") if isinstance(data, dict) else None
     if not isinstance(services, list):
         raise FetchError("arrivelah response has no services list")
-    minutes_by_no = {}
+    etas_by_no = {}
     for svc in services:
         if not isinstance(svc, dict) or not svc.get("no"):
             continue
-        nxt = svc.get("next")
-        ms = nxt.get("duration_ms") if isinstance(nxt, dict) else None
-        minutes_by_no[str(svc["no"])] = minutes_until_ms(ms)
-    return minutes_by_no
+        etas = []
+        for key in ("next", "next2", "next3"):
+            bus = svc.get(key)
+            etas.append(seconds_from_ms(bus.get("duration_ms") if isinstance(bus, dict) else None))
+        etas_by_no[str(svc["no"])] = _sorted_etas(etas)
+    return etas_by_no
 
 
-def fetch_lta_minutes(bus_stop_code, account_key):
+def fetch_lta_etas(bus_stop_code, account_key):
     r = API.get(
         LTA_BUS_ARRIVAL_URL,
         params={"BusStopCode": bus_stop_code},
@@ -350,54 +398,107 @@ def fetch_lta_minutes(bus_stop_code, account_key):
     return parse_lta(r.json())
 
 
-def fetch_arrivelah_minutes(bus_stop_code):
+def fetch_arrivelah_etas(bus_stop_code):
     r = API.get(ARRIVELAH_URL, params={"id": bus_stop_code}, timeout=API_TIMEOUT)
     r.raise_for_status()
     return parse_arrivelah(r.json())
 
 
-def fetch_minutes(bus_stop_code):
+def fetch_etas(bus_stop_code):
+    """-> ({service_no: [seconds, ...]}, source). Raises on failure."""
     if CONFIG["LTA_ACCOUNT_KEY"]:
         try:
-            return fetch_lta_minutes(bus_stop_code, CONFIG["LTA_ACCOUNT_KEY"]), "lta"
+            return fetch_lta_etas(bus_stop_code, CONFIG["LTA_ACCOUNT_KEY"]), "lta"
         except (requests.RequestException, FetchError) as e:
+            if not CONFIG["ARRIVELAH_FALLBACK"]:
+                raise FetchError(f"LTA DataMall fetch failed ({e}); arrivelah fallback is off") from e
             warn(f"LTA DataMall fetch failed ({e}), falling back to arrivelah")
-    return fetch_arrivelah_minutes(bus_stop_code), "arrivelah"
+    return fetch_arrivelah_etas(bus_stop_code), "arrivelah"
 
 
 # --------------------------------------------------------------------------
-# rendering + pushing
+# frames: what the clocks show
 # --------------------------------------------------------------------------
+#
+# A frame is {"lines": [str, ...], "colors": ["#RRGGBB", ...], "color": "#RRGGBB"}:
+# one line and color per service, in SERVICES order (rows never reorder), and
+# one color for the TC001's single scrolling line.
 
-def service_label(service_no, minutes_by_no):
-    mins = minutes_by_no.get(service_no)
-    if mins is None:
+def eta_text(seconds):
+    """ "ARR" at ARRIVING_SECONDS or less, else whole minutes rounded up."""
+    secs = round_half_up(seconds)
+    if secs <= ARRIVING_SECONDS:
+        return "ARR"
+    return str(math.ceil(secs / 60))
+
+
+def service_label(service_no, etas):
+    """'102 4/12' (next two), '102 4M' (only one), '102 ARR', '102 --' (none)."""
+    shown = [eta_text(s) for s in (etas or [])[:ARRIVALS_SHOWN]]
+    if not shown:
         return f"{service_no} --"
-    if mins == 0:
-        return f"{service_no} ARR"
-    return f"{service_no} {mins}MIN"
+    if len(shown) == 1 and shown[0] != "ARR":
+        return f"{service_no} {shown[0]}M"
+    return f"{service_no} {'/'.join(shown)}"
 
 
-def build_lines(minutes_by_no):
-    return [service_label(no, minutes_by_no) for no in CONFIG["SERVICES"]]
+def frame_color(colors):
+    """The TC001's one color: the most important state among the lines."""
+    for c in (COLOR_FAILED, COLOR_STALE, COLOR_SOONEST):
+        if c in colors:
+            return c
+    return COLOR_NO_DATA if colors and all(c == COLOR_NO_DATA for c in colors) else COLOR_FRESH
 
 
-def stale_lines():
-    """What the clocks show once arrivals can't be fetched: the service numbers
-    with "?", so old times never look live."""
-    return [f"{no} ?" for no in CONFIG["SERVICES"]]
+def build_frame(etas_by_no):
+    services = CONFIG["SERVICES"]
+    firsts = {no: etas_by_no[no][0] for no in services if etas_by_no.get(no)}
+    soonest = min(firsts, key=lambda no: firsts[no]) if firsts else None  # ties: first in SERVICES
+    lines, colors = [], []
+    for no in services:
+        lines.append(service_label(no, etas_by_no.get(no)))
+        if no not in firsts:
+            colors.append(COLOR_NO_DATA)
+        elif no == soonest and len(services) > 1:
+            colors.append(COLOR_SOONEST)
+        else:
+            colors.append(COLOR_FRESH)
+    return {"lines": lines, "colors": colors, "color": frame_color(colors)}
 
 
-def push_awtrix(ip, lines):
-    url = f"http://{ip}/api/v1/apps/pushed/{_app_path()}"
+def stale_frame(last):
+    """The last good times, all in the stale color (one failed fetch)."""
+    colors = [COLOR_STALE] * len(last["lines"])
+    return {"lines": list(last["lines"]), "colors": colors, "color": COLOR_STALE}
+
+
+def failed_frame():
+    """Fetches keep failing: the service numbers with "?", so old times never look live."""
+    lines = [f"{no} ?" for no in CONFIG["SERVICES"]]
+    colors = [COLOR_FAILED] * len(lines)
+    return {"lines": lines, "colors": colors, "color": COLOR_FAILED}
+
+
+# --------------------------------------------------------------------------
+# pushing
+# --------------------------------------------------------------------------
+
+def awtrix_payload(ip, frame):
     payload = {
-        "text": "  ".join(lines),
+        "text": "  ".join(frame["lines"]),
+        "textColor": frame["color"],
         "durationMs": CONFIG["AWTRIX_DURATION_MS"],
+        "lifetimeMs": CONFIG["LIFETIME_SECONDS"] * 1000,
         "textCase": "asTyped",
     }
     if ip in _awtrix_icon_ok and awtrix_icon_name():
         payload["icon"] = awtrix_icon_name()
-    r = requests.put(url, json=payload, timeout=CLOCK_TIMEOUT)
+    return payload
+
+
+def push_awtrix(ip, frame):
+    url = f"http://{ip}/api/v1/apps/pushed/{_app_path()}"
+    r = requests.put(url, json=awtrix_payload(ip, frame), timeout=CLOCK_TIMEOUT)
     r.raise_for_status()
 
 
@@ -409,7 +510,7 @@ def clear_awtrix(ip):
     r.raise_for_status()
 
 
-def tc002_regions(lines, icon_b64):
+def tc002_regions(frame, icon_b64):
     # The 52x16 panel would draw a plain text/icon payload at double size on a
     # 26x8 grid, so send a layout: icon in the left 16x16 box, one line per
     # service to its right. A line too long for its box scrolls through it.
@@ -419,25 +520,33 @@ def tc002_regions(lines, icon_b64):
     if icon_b64:
         regions.append({"id": "icon", "box": [0, 0, 16, 16], "icon": f"data:image/gif;base64,{icon_b64}"})
         x, width = 18, 34
-    for i, line in enumerate(lines[:2]):
-        regions.append({"id": f"line{i + 1}", "box": [x, 8 * i, width, 8], "text": line, "color": "#FFFFFF", "align": "start"})
+    for i, (line, color) in enumerate(zip(frame["lines"][:2], frame["colors"][:2], strict=True)):
+        regions.append({"id": f"line{i + 1}", "box": [x, 8 * i, width, 8], "text": line, "color": color, "align": "start"})
     return regions
 
 
-def push_awtrix_tc002(ip, lines):
+def push_awtrix_tc002(ip, frame):
     url = f"http://{ip}/api/v1/apps/pushed/{_app_path()}"
-    regions = tc002_regions(lines, tc002_icon_b64())
-    payload = {"durationMs": CONFIG["TC002_DURATION"] * 1000, "layout": {"version": 1, "regions": regions}}
+    payload = {
+        "durationMs": CONFIG["TC002_DURATION"] * 1000,
+        "lifetimeMs": CONFIG["LIFETIME_SECONDS"] * 1000,
+        "layout": {"version": 1, "regions": tc002_regions(frame, tc002_icon_b64())},
+    }
     r = requests.put(url, json=payload, timeout=CLOCK_TIMEOUT)
     r.raise_for_status()
 
 
-def push_ulanzi_tc002(ip, lines):
+def push_ulanzi_tc002(ip, frame):
+    # Experimental: no longer tested on a live clock. The stock firmware has no
+    # lifetime/TTL, so a dead host leaves the last push on screen.
     url = f"http://{ip}/api/custom"
     icon = tc002_icon_b64()
     # icon fills the leftmost 16px column (full panel height); text starts after it
     x = 18 if icon else 1
-    text = [{"content": line, "fontHeight": 5, "x": x, "y": 1 + 8 * i, "color": "#FFFFFF"} for i, line in enumerate(lines[:2])]
+    text = [
+        {"content": line, "fontHeight": 5, "x": x, "y": 1 + 8 * i, "color": color}
+        for i, (line, color) in enumerate(zip(frame["lines"][:2], frame["colors"][:2], strict=True))
+    ]
     payload = {"duration": CONFIG["TC002_DURATION"], "text": text}
     if icon:
         payload["image"] = [{"data": f"data:image/gif;base64,{icon}", "position": [0, 0]}]
@@ -476,8 +585,8 @@ def _on_all_clocks(verb, handlers, *args):
         return sum(pool.map(one, CLOCKS.items()))
 
 
-def push_all(lines):
-    return _on_all_clocks("push", PUSHERS, lines)
+def push_all(frame):
+    return _on_all_clocks("push", PUSHERS, frame)
 
 
 def clear_all():
@@ -485,55 +594,172 @@ def clear_all():
 
 
 # --------------------------------------------------------------------------
+# preview: the clock layouts as text, no clock contacted
+# --------------------------------------------------------------------------
+
+# 3x5 pixel font close to the clocks' own small font (approximate: the
+# firmware's glyphs and spacing differ slightly). 15 bits per glyph, row-major.
+_FONT = {
+    "0": "111101101101111", "1": "010110010010111", "2": "111001111100111", "3": "111001111001111",
+    "4": "101101111001001", "5": "111100111001111", "6": "111100111101111", "7": "111001001010010",
+    "8": "111101111101111", "9": "111101111001111", "A": "010101111101101", "B": "110101110101110",
+    "C": "011100100100011", "D": "110101101101110", "E": "111100110100111", "F": "111100110100100",
+    "G": "011100101101011", "H": "101101111101101", "I": "111010010010111", "J": "001001001101010",
+    "K": "101101110101101", "L": "100100100100111", "M": "101111111101101", "N": "110101101101101",
+    "O": "010101101101010", "P": "110101110100100", "Q": "010101101110011", "R": "110101110101101",
+    "S": "011100010001110", "T": "111010010010010", "U": "101101101101111", "V": "101101101101010",
+    "W": "101101111111101", "X": "101101010101101", "Y": "101101010010010", "Z": "111001010100111",
+    " ": "000000000000000", "-": "000000111000000", "/": "001001010100100", "?": "111001010000010",
+}
+_UNKNOWN_GLYPH = "111111111111111"
+
+
+def text_pixels(text):
+    """-> 8 rows of booleans: the text in the 3x5 font, 1 px apart, from row 1."""
+    rows = [[] for _ in range(8)]
+    for i, ch in enumerate(text.upper()):
+        bits = _FONT.get(ch, _UNKNOWN_GLYPH)
+        for y in range(8):
+            if i:
+                rows[y].append(False)
+            rows[y].extend(bits[(y - 1) * 3 + x] == "1" if 1 <= y <= 5 else False for x in range(3))
+    return rows
+
+
+def _paint(canvas, x0, y0, width, rows, color):
+    """Draw rows (clipped to width) at x0, y0. Returns True if they didn't fit."""
+    for y, row in enumerate(rows):
+        for x, on in enumerate(row[:width]):
+            if on:
+                canvas[y0 + y][x0 + x] = color
+    return bool(rows and len(rows[0]) > width)
+
+
+def _ansi(color, text):
+    r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    return f"\x1b[38;2;{r};{g};{b}m{text}\x1b[0m"
+
+
+def render_canvas(canvas, ansi=False):
+    out = []
+    for row in canvas:
+        cells = []
+        for px in row:
+            if px is None:
+                cells.append(".")
+            elif px == "icon":
+                cells.append("+")
+            else:
+                cells.append(_ansi(px, "#") if ansi else "#")
+        out.append("|" + "".join(cells) + "|")
+    border = "+" + "-" * len(canvas[0]) + "+"
+    return "\n".join([border, *out, border])
+
+
+def preview_tc001(frame, icon=True):
+    # 32x8; an 8x8 icon on the left with the text from x 9. Longer text scrolls.
+    canvas = [[None] * 32 for _ in range(8)]
+    x = 0
+    if icon:
+        for row in canvas:
+            row[:8] = ["icon"] * 8
+        x = 9
+    text = "  ".join(frame["lines"])
+    scrolls = _paint(canvas, x, 0, 32 - x, text_pixels(text), frame["color"])
+    return canvas, scrolls
+
+
+def preview_tc002(frame, icon=True):
+    # 52x16; the 16x16 icon box, then one 8-px line per service from x 18.
+    canvas = [[None] * 52 for _ in range(16)]
+    x, width = 0, 52
+    if icon:
+        for row in canvas:
+            row[:16] = ["icon"] * 16
+        x, width = 18, 34
+    scrolls = False
+    for i, (line, color) in enumerate(zip(frame["lines"][:2], frame["colors"][:2], strict=True)):
+        scrolls |= _paint(canvas, x, 8 * i, width, text_pixels(line), color)
+    return canvas, scrolls
+
+
+def preview(frame, ansi=False):
+    """Both layouts as text art ('+' = icon box), plus which lines would scroll."""
+    parts = []
+    for name, fn, icon in (
+        ("TC001 32x8 (AWTRIX NG)", preview_tc001, bool(awtrix_icon_name())),
+        ("TC002 52x16", preview_tc002, bool(tc002_icon_b64())),
+    ):
+        canvas, scrolls = fn(frame, icon)
+        note = " - text too wide, scrolls on the clock" if scrolls else ""
+        parts.append(f"{name}{note}\n{render_canvas(canvas, ansi)}")
+    legend = ", ".join(f"{t} {c}" for t, c in zip(frame["lines"], frame["colors"], strict=True))
+    parts.append(f"lines: {legend}; TC001 color {frame['color']}")
+    return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------
 # main loop
 # --------------------------------------------------------------------------
 
-# Consecutive failed fetches and consecutive empty answers, across polls.
-STATE = {"failures": 0, "empties": 0}
+# Consecutive failed fetches and empty answers across polls, and the last
+# frame built from good data (shown in the stale color after one failure).
+STATE = {"failures": 0, "empties": 0, "last": None}
 
 
 def reset_state():
-    STATE.update(failures=0, empties=0)
+    STATE.update(failures=0, empties=0, last=None)
 
 
-def run_once(dry_run=False):
-    """One poll. Returns the lines pushed, [] when the clocks were cleared, or
-    None when nothing was sent.
+def next_frame():
+    """Fetch and decide what to show: ("push", frame), ("clear", None) or
+    ("keep", None), plus a log note.
 
-    - A failed fetch keeps the last good display for STALE_AFTER_FAILURES - 1
-      polls, then shows "<service> ?" until a fetch works again.
+    - A failed fetch shows the last good times in the stale color; from the
+      STALE_AFTER_FAILURES-th failure in a row, "<service> ?" in red.
     - An answer with no time for any service clears the clocks only after
       CLEAR_AFTER_EMPTY of them in a row (e.g. overnight), so one odd empty
       response doesn't blank the clocks.
     """
-    push, clear = (lambda lines: 0, lambda: 0) if dry_run else (push_all, clear_all)
     try:
-        minutes_by_no, source = fetch_minutes(CONFIG["BUS_STOP_CODE"])
+        etas_by_no, source = fetch_etas(CONFIG["BUS_STOP_CODE"])
     except (requests.RequestException, FetchError) as e:
         STATE["failures"] += 1
         warn(f"fetch failed ({STATE['failures']} in a row): {e}")
         if STATE["failures"] < STALE_AFTER_FAILURES:
-            return None
-        lines = stale_lines()
-        ok = push(lines)
-        log(f"arrivals unavailable - showing stale state on {ok}/{len(CLOCKS)} clocks: {' | '.join(lines)}")
-        return lines
+            if STATE["last"] is None:
+                return "keep", None, "arrivals unavailable, nothing shown yet"
+            return "push", stale_frame(STATE["last"]), "arrivals unavailable - last times as stale"
+        return "push", failed_frame(), "arrivals unavailable"
     STATE["failures"] = 0
 
-    if all(minutes_by_no.get(no) is None for no in CONFIG["SERVICES"]):
+    if not any(etas_by_no.get(no) for no in CONFIG["SERVICES"]):
         STATE["empties"] += 1
         if STATE["empties"] < CLEAR_AFTER_EMPTY:
-            log(f"no times for any service (via {source}), {STATE['empties']} in a row - keeping the display")
-            return None
-        ok = clear()
-        log(f"no scheduled buses (via {source}) - cleared {ok}/{len(CLOCKS)} clocks")
-        return []
+            return "keep", None, f"no times for any service (via {source}), {STATE['empties']} in a row - keeping the display"
+        STATE["last"] = None
+        return "clear", None, f"no scheduled buses (via {source})"
     STATE["empties"] = 0
 
-    lines = build_lines(minutes_by_no)
-    ok = push(lines)
-    log(f"{'would push' if dry_run else 'pushed'} via {source} to {ok}/{len(CLOCKS)} clocks: {' | '.join(lines)}")
-    return lines
+    frame = build_frame(etas_by_no)
+    STATE["last"] = frame
+    return "push", frame, f"via {source}"
+
+
+def run_once(dry_run=False):
+    """One poll. Returns the frame pushed, None when the clocks were cleared
+    or nothing was sent."""
+    action, frame, note = next_frame()
+    if action == "keep":
+        log(note)
+        return None
+    if action == "clear":
+        ok = 0 if dry_run else clear_all()
+        log(f"{note} - {'would clear' if dry_run else 'cleared'} {ok}/{len(CLOCKS)} clocks")
+        return None
+    ok = 0 if dry_run else push_all(frame)
+    log(f"{note} - {'would push' if dry_run else 'pushed'} to {ok}/{len(CLOCKS)} clocks: {' | '.join(frame['lines'])}")
+    return frame
 
 
 def _raise_keyboard_interrupt(signum, frame):
@@ -547,6 +773,7 @@ def poll_forever():
         if in_quiet_hours(CONFIG["QUIET_HOURS"], datetime.now()):
             if not quiet:
                 clear_all()
+                reset_state()
                 log("quiet hours - clocks cleared, pausing fetches")
                 quiet = True
         else:
@@ -574,6 +801,8 @@ def parse_args(argv=None):
     mode.add_argument("--clear", action="store_true", help="remove the app from every clock and exit")
     mode.add_argument("--check", action="store_true", help="validate .env and print the settings; no network")
     mode.add_argument("--dry-run", action="store_true", help="fetch once and print what would be pushed; clocks untouched")
+    mode.add_argument("--preview", action="store_true",
+                      help="fetch once and draw both clock layouts in the terminal; clocks untouched")
     return p.parse_args(argv)
 
 
@@ -582,7 +811,7 @@ def describe_config():
     shown = {k: v for k, v in CONFIG.items() if k != "LTA_ACCOUNT_KEY"}
     shown["LTA_ACCOUNT_KEY"] = "set" if CONFIG["LTA_ACCOUNT_KEY"] else "not set (arrivelah only)"
     lines = [f"{k} = {v}" for k, v in shown.items()]
-    lines += [f"clock {ip} = {kind}" for ip, kind in CLOCKS.items()]
+    lines += [f"clock {ip} = {kind}" + (" (experimental)" if kind == "ulanzi_tc002" else "") for ip, kind in CLOCKS.items()]
     return "\n".join(lines)
 
 
@@ -599,6 +828,13 @@ def main(argv=None):
         return
     if args.dry_run:
         run_once(dry_run=True)
+        return
+    if args.preview:
+        action, frame, note = next_frame()
+        if action != "push":
+            print(f"{note}: the clocks would {'be cleared' if action == 'clear' else 'keep their display'}")
+            return
+        print(preview(frame, ansi=sys.stdout.isatty()))
         return
     ensure_awtrix_icon()
     if args.once:

@@ -1,5 +1,5 @@
 {
-  "name": "SG Bus - Next Arrival (102/136, TC002 on Ulanzi firmware)",
+  "name": "SG Bus - Next Arrival (102/136, TC002 on Ulanzi firmware, experimental)",
   "nodes": [
     {
       "parameters": {
@@ -26,7 +26,8 @@
             { "name": "SERVICES", "type": "string", "value": "102,136" },
             { "name": "CLOCK_IP", "type": "string", "value": "YOUR_CLOCK_IP" },
             { "name": "CLOCK2_IP", "type": "string", "value": "YOUR_CLOCK2_IP" },
-            { "name": "APP_NAME", "type": "string", "value": "sgbus" }
+            { "name": "APP_NAME", "type": "string", "value": "sgbus" },
+            { "name": "ARRIVELAH_FALLBACK", "type": "string", "value": "true" }
           ]
         }
       },
@@ -48,21 +49,21 @@
             { "name": "accept", "value": "application/json" }
           ]
         },
-        "options": { "timeout": 8000 }
+        "options": {
+          "timeout": 5000,
+          "redirect": { "redirect": { "followRedirects": false } }
+        }
       },
       "name": "Fetch LTA Bus Arrival",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "onError": "continueErrorOutput",
-      "retryOnFail": true,
-      "maxTries": 2,
-      "waitBetweenTries": 1000,
       "position": [-1000, 0],
       "id": "bfc30340-ae9a-4c41-a01a-e14489f338a9"
     },
     {
       "parameters": {
-        "jsCode": "const data = $json;\nif (!Array.isArray(data.Services)) throw new Error('LTA response has no Services list');\nconst now = Date.now();\nconst minutesByNo = {};\nfor (const svc of data.Services) {\n  if (!svc || !svc.ServiceNo) continue;\n  const iso = svc.NextBus && svc.NextBus.EstimatedArrival;\n  // An unparseable timestamp gives NaN: treat it as \"no prediction\", never \"NaNMIN\".\n  const t = typeof iso === 'string' && iso ? Date.parse(iso) : NaN;\n  minutesByNo[String(svc.ServiceNo)] = Number.isFinite(t) ? Math.max(0, Math.round((t - now) / 60000)) : null;\n}\nreturn [{ json: { minutesByNo, source: 'lta' } }];"
+        "jsCode": "const data = $json;\nif (!Array.isArray(data.Services)) throw new Error('LTA response has no Services list');\nconst now = Date.now();\nconst etasByNo = {};\nfor (const svc of data.Services) {\n  if (!svc || !svc.ServiceNo) continue;\n  // Seconds to each of the next three buses, soonest first: if NextBus is\n  // empty, NextBus2 moves up. An unparseable timestamp is \"no prediction\", never NaN.\n  const etas = [];\n  for (const key of ['NextBus', 'NextBus2', 'NextBus3']) {\n    const iso = svc[key] && svc[key].EstimatedArrival;\n    const t = typeof iso === 'string' && iso ? Date.parse(iso) : NaN;\n    if (Number.isFinite(t)) etas.push(Math.max(0, (t - now) / 1000));\n  }\n  etasByNo[String(svc.ServiceNo)] = etas.sort((a, b) => a - b);\n}\nreturn [{ json: { etasByNo, source: 'lta' } }];"
       },
       "name": "Normalize LTA",
       "type": "n8n-nodes-base.code",
@@ -73,9 +74,33 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ String($('Config (edit per location)').first().json.ARRIVELAH_FALLBACK).trim().toLowerCase() }}",
+              "rightValue": "true",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "name": "Arrivelah Fallback On?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-900, 200],
+      "id": "7d3f0c2e-4444-4d5e-8f6a-7b8c9d0e1f2a"
+    },
+    {
+      "parameters": {
         "method": "GET",
         "url": "=https://arrivelah2.busrouter.sg/?id={{ encodeURIComponent($('Config (edit per location)').item.json.BUS_STOP_CODE) }}",
-        "options": { "timeout": 8000 }
+        "options": { "timeout": 5000 }
       },
       "name": "Fetch Arrivelah (fallback)",
       "type": "n8n-nodes-base.httpRequest",
@@ -83,13 +108,13 @@
       "onError": "continueErrorOutput",
       "retryOnFail": true,
       "maxTries": 2,
-      "waitBetweenTries": 1000,
+      "waitBetweenTries": 500,
       "position": [-800, 160],
       "id": "c7e5334f-3708-4ee4-b750-3e8b807920c9"
     },
     {
       "parameters": {
-        "jsCode": "const data = $json;\nif (!Array.isArray(data.services)) throw new Error('arrivelah response has no services list');\nconst minutesByNo = {};\nfor (const svc of data.services) {\n  if (!svc || !svc.no) continue;\n  const ms = svc.next && svc.next.duration_ms;\n  // Only a finite number is a duration (not a string, Infinity or NaN).\n  minutesByNo[String(svc.no)] = (typeof ms === 'number' && Number.isFinite(ms)) ? Math.max(0, Math.round(ms / 60000)) : null;\n}\nreturn [{ json: { minutesByNo, source: 'arrivelah' } }];"
+        "jsCode": "const data = $json;\nif (!Array.isArray(data.services)) throw new Error('arrivelah response has no services list');\nconst etasByNo = {};\nfor (const svc of data.services) {\n  if (!svc || !svc.no) continue;\n  // Seconds to each of the next three buses, soonest first. Only a finite\n  // number is a duration (not a string, Infinity or NaN).\n  const etas = [];\n  for (const key of ['next', 'next2', 'next3']) {\n    const ms = svc[key] && svc[key].duration_ms;\n    if (typeof ms === 'number' && Number.isFinite(ms)) etas.push(Math.max(0, ms / 1000));\n  }\n  etasByNo[String(svc.no)] = etas.sort((a, b) => a - b);\n}\nreturn [{ json: { etasByNo, source: 'arrivelah' } }];"
       },
       "name": "Normalize Arrivelah",
       "type": "n8n-nodes-base.code",
@@ -100,7 +125,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nconst minutesByNo = $json.minutesByNo;\n// Counters survive between production executions (workflow static data).\nconst state = $getWorkflowStaticData('global');\nstate.failures = 0;\n\nfunction label(no) {\n  const mins = minutesByNo[no];\n  if (mins === null || mins === undefined) return `${no} --`;\n  if (mins === 0) return `${no} ARR`;\n  return `${no} ${mins}MIN`;\n}\n\nconst hasAnyData = services.some(no => Number.isFinite(minutesByNo[no]));\nif (!hasAnyData) {\n  // One empty answer can be a glitch: keep the display; clear after two in a row.\n  state.empties = (state.empties || 0) + 1;\n  if (state.empties < 2) return [];\n} else {\n  state.empties = 0;\n}\nreturn [{ json: { lines: services.map(label), source: $json.source, hasAnyData } }];"
+        "jsCode": "const cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nconst etasByNo = $json.etasByNo || {};\nconst COLOR = { fresh: '#FFFFFF', soonest: '#00C853', noData: '#9E9E9E' };\n// Counters and the last good lines survive between production executions\n// (workflow static data).\nconst state = $getWorkflowStaticData('global');\nstate.failures = 0;\n\n// \"ARR\" at 60 s or less, else whole minutes rounded UP, so the display never\n// understates the wait. Same rules as bus_feeder.py.\nfunction eta(secs) {\n  const s = Math.round(secs);\n  return s <= 60 ? 'ARR' : String(Math.ceil(s / 60));\n}\n// '102 4/12' (next two), '102 4M' (only one), '102 ARR', '102 --' (none).\nfunction label(no, etas) {\n  const shown = (etas || []).slice(0, 2).map(eta);\n  if (!shown.length) return `${no} --`;\n  if (shown.length === 1 && shown[0] !== 'ARR') return `${no} ${shown[0]}M`;\n  return `${no} ${shown.join('/')}`;\n}\nconst has = no => Array.isArray(etasByNo[no]) && etasByNo[no].length > 0;\n\nif (!services.some(has)) {\n  // One empty answer can be a glitch: keep the display; clear after two in a row.\n  state.empties = (state.empties || 0) + 1;\n  if (state.empties < 2) return [];\n  state.last = null;\n  return [{ json: { source: $json.source, hasAnyData: false } }];\n}\nstate.empties = 0;\n\n// Rows keep SERVICES order; the soonest service is marked by color instead\n// (ties: the first listed).\nlet soonest = null;\nfor (const no of services) {\n  if (has(no) && (soonest === null || etasByNo[no][0] < etasByNo[soonest][0])) soonest = no;\n}\nconst lines = services.map(no => label(no, etasByNo[no]));\nconst colors = services.map(no =>\n  !has(no) ? COLOR.noData : (no === soonest && services.length > 1 ? COLOR.soonest : COLOR.fresh));\n// The TC001 has one color for its whole line.\nconst color = colors.includes(COLOR.soonest) ? COLOR.soonest\n  : colors.every(c => c === COLOR.noData) ? COLOR.noData : COLOR.fresh;\nstate.last = { lines, colors, color };\nreturn [{ json: { lines, colors, color, source: $json.source, hasAnyData: true } }];"
       },
       "name": "Build Lines",
       "type": "n8n-nodes-base.code",
@@ -134,7 +159,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const lines = $json.lines;\n// No icon in this public template (see README.md — the deployed icon is\n// a trademarked mark, gitignored, not shippable here). Add `icon: '<id>'`\n// once you've uploaded your own icon to the AWTRIX clock's /ICONS folder.\nreturn [{ json: {\n  text: lines.join('  '),\n  durationMs: 8000,\n  textCase: 'asTyped'\n} }];"
+        "jsCode": "// No icon in this public template (see README.md — the deployed icon is\n// a trademarked mark, gitignored, not shippable here). Add `icon: '<id>'`\n// once you've uploaded your own icon to the AWTRIX clock's /ICONS folder.\n// lifetimeMs: the clock drops the app 2.5 min (5 polls) after the last push,\n// so a dead n8n host blanks it instead of leaving old times up.\nreturn [{ json: {\n  text: $json.lines.join('  '),\n  textColor: $json.color,\n  durationMs: 8000,\n  lifetimeMs: 150000,\n  textCase: 'asTyped'\n} }];"
       },
       "name": "Build Payload AWTRIX",
       "type": "n8n-nodes-base.code",
@@ -144,7 +169,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const lines = $json.lines;\n// No inline icon in this public template (see README.md). If you add\n// one, embed it as base64 in an `image` array and shift x to ~18 to\n// leave room for its 16px-wide column.\nconst text = [\n  { content: lines[0], fontHeight: 5, x: 0, y: 1, color: '#FFFFFF' }\n];\nif (lines.length > 1) {\n  text.push({ content: lines[1], fontHeight: 5, x: 0, y: 9, color: '#FFFFFF' });\n}\nreturn [{ json: { duration: 10, text } }];"
+        "jsCode": "const { lines, colors } = $json;\n// Stock Ulanzi firmware (experimental: no longer tested on a live clock). It\n// has no lifetime/TTL, so a dead n8n host leaves the last push on screen.\n// No inline icon in this public template (see README.md). If you add one,\n// embed it as base64 in an `image` array and shift x to ~18 to leave room\n// for its 16px-wide column.\nconst text = lines.slice(0, 2).map((content, i) =>\n  ({ content, fontHeight: 5, x: 0, y: 1 + 8 * i, color: colors[i] }));\nreturn [{ json: { duration: 10, text } }];"
       },
       "name": "Build Payload TC002",
       "type": "n8n-nodes-base.code",
@@ -233,7 +258,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Both sources failed. Keep the last good display once, then show the\n// services with \"?\" so old times never look live. A working fetch resets this\n// in Build Lines.\nconst state = $getWorkflowStaticData('global');\nstate.failures = (state.failures || 0) + 1;\nif (state.failures < 2) return [];\nconst cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nreturn [{ json: { lines: services.map(no => `${no} ?`), source: 'stale', hasAnyData: true } }];"
+        "jsCode": "// No arrivals this run: both sources failed, or LTA failed with the arrivelah\n// fallback off. First failure: the last good times in amber, so they don't\n// look live. From the second: \"<service> ?\" in red. A working fetch resets\n// this in Build Lines.\nconst STALE = '#FFB300', FAILED = '#FF1744';\nconst state = $getWorkflowStaticData('global');\nstate.failures = (state.failures || 0) + 1;\nif (state.failures < 2) {\n  if (!state.last) return [];\n  const lines = state.last.lines;\n  return [{ json: { lines, colors: lines.map(() => STALE), color: STALE, source: 'stale', hasAnyData: true } }];\n}\nconst cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nconst lines = services.map(no => `${no} ?`);\nreturn [{ json: { lines, colors: lines.map(() => FAILED), color: FAILED, source: 'failed', hasAnyData: true } }];"
       },
       "name": "Stale State",
       "type": "n8n-nodes-base.code",
@@ -252,13 +277,19 @@
     "Fetch LTA Bus Arrival": {
       "main": [
         [{ "node": "Normalize LTA", "type": "main", "index": 0 }],
-        [{ "node": "Fetch Arrivelah (fallback)", "type": "main", "index": 0 }]
+        [{ "node": "Arrivelah Fallback On?", "type": "main", "index": 0 }]
       ]
     },
     "Normalize LTA": {
       "main": [
         [{ "node": "Build Lines", "type": "main", "index": 0 }],
-        [{ "node": "Fetch Arrivelah (fallback)", "type": "main", "index": 0 }]
+        [{ "node": "Arrivelah Fallback On?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Arrivelah Fallback On?": {
+      "main": [
+        [{ "node": "Fetch Arrivelah (fallback)", "type": "main", "index": 0 }],
+        [{ "node": "Stale State", "type": "main", "index": 0 }]
       ]
     },
     "Fetch Arrivelah (fallback)": {
@@ -299,6 +330,7 @@
     }
   },
   "settings": {
-    "executionOrder": "v1"
+    "executionOrder": "v1",
+    "executionTimeout": 25
   }
 }
