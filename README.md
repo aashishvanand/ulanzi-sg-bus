@@ -69,15 +69,38 @@ worked.
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 
-venv/bin/python3 bus_feeder.py --once     # single push, then exit
-venv/bin/python3 bus_feeder.py            # poll loop (every 30s by default)
-venv/bin/python3 bus_feeder.py --clear    # remove the app from every clock
+cp .env.example .env                        # then fill it in
+venv/bin/python3 bus_feeder.py --check      # validate .env and print the settings (no network)
+venv/bin/python3 bus_feeder.py --dry-run    # fetch once, print what would be pushed, touch no clock
+venv/bin/python3 bus_feeder.py --once       # single push, then exit
+venv/bin/python3 bus_feeder.py              # poll loop (every 30s by default)
+venv/bin/python3 bus_feeder.py --clear      # remove the app from every clock
 ```
 
 Config is validated at startup: a malformed `BUS_STOP_CODE`, `SERVICES`,
 `APP_NAME`, `CLOCKS` entry or `QUIET_HOURS` exits with an error saying which
-one is wrong. Missing icon files are not an error; the clock just gets a
-push with no icon.
+one is wrong. A TC002 (either kind) shows two lines, so more than two
+`SERVICES` with a TC002 in `CLOCKS` is an error too.
+
+**When the data goes away:**
+
+- If both LTA and arrivelah fail, the clocks keep the last good times for
+  one poll; from the second failed poll on they show `102 ?` / `136 ?` until a
+  fetch works again.
+- An answer with no time for any service clears the clocks only after two
+  such answers in a row (e.g. overnight), so one odd empty response doesn't
+  blank them.
+- The n8n workflows do the same (the **Stale State** node and **Build
+  Lines**, counting with workflow static data, which n8n keeps for active
+  production executions only, not for manual test runs).
+- Minutes are rounded half up (2.5 → 3) in both Python and the workflows.
+
+**Missing icon files** never stop a push:
+
+- TC001 (`awtrix`): if `icons/transport_icon_8.gif` is missing, or its upload
+  to the clock failed, the push is text only (no `icon` field).
+- TC002 (`awtrix_tc002`, `ulanzi_tc002`): if `icons/transport_icon_16.gif` is
+  missing, the push has no icon and the text uses the full width.
 
 Config is via environment variables (all optional, shown with defaults):
 
@@ -190,9 +213,9 @@ arrival times, generated from a reference photo (`icon.jpeg`) via
 `generate_transport_icon.py`:
 
 - **TC001 (AWTRIX NG)**: uploaded once to the device's `/ICONS` folder and
-  referenced by ID (`icon: "sgpt_wave"`) in every push — AWTRIX has a
-  real icon-by-ID system, so `ensure_awtrix_icon()` only uploads it if
-  it's missing.
+  referenced by ID in every push. The ID is `sgpt_` plus the first 8 hex
+  digits of the GIF's SHA-256, so `ensure_awtrix_icon()` uploads it only if
+  that exact picture is missing.
 - **TC002**: the 16×16 icon travels inline in *every* push, so nothing
   has to be uploaded to that clock: as a `data:image/gif;base64,…` URL in
   the layout's icon box on AWTRIX NG, or in `image[]` on the stock
@@ -202,11 +225,9 @@ arrival times, generated from a reference photo (`icon.jpeg`) via
 [Wikimedia Commons licensing](https://commons.wikimedia.org/wiki/File:Singapore_Public_Transport_logo.jpg)),
 used here only for a personal display. `icon.jpeg`,
 `icons/transport_icon_8.gif`, and `icons/transport_icon_16.gif` are all
-gitignored. If you clone this repo fresh, `bus_feeder.py` will fail on
-the missing icon file until you drop in your own `icon.jpeg` and run
-`python3 generate_transport_icon.py` — or edit `bus_feeder.py` to skip
-the icon entirely and ship text-only, which is what the public n8n
-templates do (no icon reference at all,
+gitignored. On a fresh clone `bus_feeder.py` pushes text only until you
+drop in your own `icon.jpeg` and run `python3 generate_transport_icon.py`.
+The public n8n templates are text-only too (no icon reference at all,
 since there's no safe default to ship).
 
 **Two different generation strategies, one per resolution** — the actual
@@ -231,11 +252,12 @@ algorithmic downscale doesn't work well at both sizes:
 these**: replacing the icon *file* on the AWTRIX clock under the same
 filename did not refresh what was actually shown on the panel — the
 firmware appears to cache the decoded bitmap in memory keyed by the icon
-name, independent of on-disk content. The fix each time was bumping the
+name, independent of on-disk content. The fix each time was a new
 icon id (`transport_icon` → `sgpt_mark` → `sgpt_wave`) rather than
-re-uploading under the same name. If you regenerate this icon again,
-bump `AWTRIX_ICON_NAME` (and the matching reference in
-`n8n_bus_workflow.local.json`) again too.
+re-uploading under the same name. The id is now derived from the file's
+content, so a regenerated icon gets a new id by itself. Old icon files stay
+in the clock's `/ICONS` folder; delete them there if space matters. The
+icon id in your own `n8n_bus_workflow.local.json` is still set by hand.
 
 ## Network
 

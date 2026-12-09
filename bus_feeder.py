@@ -18,7 +18,10 @@ push format:
                     {} body to clear
 See README.md.
 """
+import argparse
 import base64
+import hashlib
+import math
 import os
 import re
 import signal
@@ -46,14 +49,11 @@ ICONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 # generate_transport_icon.py. Neither the source image nor these two
 # generated files are committed to git (trademarked/non-free mark, see
 # README.md). Regenerate locally from your own copy of icon.jpeg if missing.
-AWTRIX_ICON_NAME = "sgpt_wave"  # uploaded once, referenced by ID thereafter
-# ^ AWTRIX NG appears to cache a loaded icon's bitmap in memory keyed by
-# this name, independent of the file's on-disk content. Replacing the
-# file under the same name did NOT refresh what was shown on the panel.
-# Bumping the id forces it to load fresh. If you ever regenerate this
-# icon again, bump the name again (or power-cycle the clock) rather than
-# just re-uploading under the same name.
 AWTRIX_ICON_PATH = os.path.join(ICONS_DIR, "transport_icon_8.gif")
+# AWTRIX NG caches a loaded icon's bitmap in memory keyed by its name, so a
+# file replaced under the same name keeps showing the old picture. The name is
+# therefore derived from the GIF's content: a regenerated icon gets a new name
+# and loads fresh, with no manual renaming.
 TC002_ICON_PATH = os.path.join(ICONS_DIR, "transport_icon_16.gif")
 
 _BUS_STOP_RE = re.compile(r"^\d{5}$")
@@ -61,6 +61,15 @@ _SERVICE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 _APP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(:\d{1,5})?$")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+TC002_KINDS = ("awtrix_tc002", "ulanzi_tc002")
+TC002_MAX_SERVICES = 2  # the 16-px-high panel has two text lines
+
+# Failure handling (see run_once): how many failed fetches keep the last good
+# display before the clocks show "<service> ?", and how many consecutive empty
+# answers it takes to treat the stop as having no service and clear the clocks.
+STALE_AFTER_FAILURES = 2
+CLEAR_AFTER_EMPTY = 2
 
 # Populated by configure() from the environment (.env) in main().
 CONFIG = {}
@@ -155,6 +164,10 @@ def load_config(env):
     clocks = parse_clocks(env.get("CLOCKS", ""))
     if not clocks:
         raise SystemExit("Set CLOCKS in .env, e.g. CLOCKS=192.168.1.30=awtrix,192.168.1.31=awtrix_tc002")
+    if len(cfg["SERVICES"]) > TC002_MAX_SERVICES and any(k in TC002_KINDS for k in clocks.values()):
+        raise SystemExit(
+            f"SERVICES: a TC002 clock shows at most {TC002_MAX_SERVICES} services, got {len(cfg['SERVICES'])}"
+        )
     return cfg, clocks
 
 
@@ -175,6 +188,20 @@ def _app_path():
 # --------------------------------------------------------------------------
 
 _tc002_icon_cache = {}
+_awtrix_icon = {}       # {"name": str | None}, from the GIF's content
+_awtrix_icon_ok = set()  # TC001 clocks that have the current icon
+
+
+def awtrix_icon_name():
+    """`sgpt_<8 hex>` from the TC001 GIF's SHA-256, or None if the file isn't there."""
+    if "name" not in _awtrix_icon:
+        try:
+            with open(AWTRIX_ICON_PATH, "rb") as f:
+                _awtrix_icon["name"] = "sgpt_" + hashlib.sha256(f.read()).hexdigest()[:8]
+        except OSError as e:
+            warn(f"AWTRIX icon unavailable, pushing text only: {e}")
+            _awtrix_icon["name"] = None
+    return _awtrix_icon["name"]
 
 
 def tc002_icon_b64():
@@ -194,25 +221,31 @@ def tc002_icon_b64():
 
 
 def ensure_awtrix_icon():
-    """Upload the transport-symbol icon to every AWTRIX TC001 clock missing it."""
+    """Upload the transport-symbol icon to every AWTRIX TC001 clock missing it.
+
+    Records which clocks have it: a push to a clock without the icon sends text
+    only, instead of naming an icon the clock can't show."""
+    name = awtrix_icon_name()
     for ip in (ip for ip, kind in CLOCKS.items() if kind == "awtrix"):
+        if not name:
+            continue
         try:
             r = requests.get(f"http://{ip}/api/v1/files", params={"dir": "/ICONS"}, timeout=CLOCK_TIMEOUT)
             r.raise_for_status()
             names = {f.get("name") for f in r.json().get("files", []) if isinstance(f, dict)}
-            if f"{AWTRIX_ICON_NAME}.gif" in names:
-                continue
-            with open(AWTRIX_ICON_PATH, "rb") as f:
-                up = requests.post(
-                    f"http://{ip}/api/v1/files",
-                    params={"dir": "/ICONS"},
-                    files={"file": (f"{AWTRIX_ICON_NAME}.gif", f, "image/gif")},
-                    timeout=10,
-                )
-            up.raise_for_status()
-            log(f"uploaded {AWTRIX_ICON_NAME}.gif to AWTRIX clock ({ip})")
+            if f"{name}.gif" not in names:
+                with open(AWTRIX_ICON_PATH, "rb") as f:
+                    up = requests.post(
+                        f"http://{ip}/api/v1/files",
+                        params={"dir": "/ICONS"},
+                        files={"file": (f"{name}.gif", f, "image/gif")},
+                        timeout=10,
+                    )
+                up.raise_for_status()
+                log(f"uploaded {name}.gif to AWTRIX clock ({ip})")
+            _awtrix_icon_ok.add(ip)
         except (requests.RequestException, OSError, ValueError, AttributeError) as e:
-            warn(f"could not ensure AWTRIX icon on {ip}: {e}")
+            warn(f"could not ensure AWTRIX icon on {ip}, pushing text only: {e}")
 
 
 # --------------------------------------------------------------------------
@@ -238,12 +271,22 @@ def _make_api_session():
 API = _make_api_session()
 
 
+def round_minutes(value):
+    """Round half up, as JavaScript's Math.round does (Python's round() rounds
+    half to even), so this script and the n8n workflows agree at x.5."""
+    return math.floor(value + 0.5)
+
+
 def minutes_until_ms(duration_ms):
-    if duration_ms is None:
+    # Only a finite JSON number is a duration (not a string, bool, Infinity or
+    # NaN), the same rule as the n8n workflows' Normalize Arrivelah node.
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
+        return None
+    if not math.isfinite(duration_ms):
         return None
     try:
-        return max(0, round(float(duration_ms) / 60000))
-    except (TypeError, ValueError):
+        return max(0, round_minutes(duration_ms / 60000))
+    except OverflowError:
         return None
 
 
@@ -256,7 +299,7 @@ def minutes_until_iso(iso_str, now=None):
         return None
     now = now or datetime.now(arrival.tzinfo)
     try:
-        return max(0, round((arrival - now).total_seconds() / 60))
+        return max(0, round_minutes((arrival - now).total_seconds() / 60))
     except TypeError:  # naive vs aware mix
         return None
 
@@ -297,7 +340,12 @@ def fetch_lta_minutes(bus_stop_code, account_key):
         params={"BusStopCode": bus_stop_code},
         headers={"AccountKey": account_key, "accept": "application/json"},
         timeout=API_TIMEOUT,
+        # requests strips only Authorization on a cross-host redirect, not a custom
+        # AccountKey header, so a redirect must not be followed with the key.
+        allow_redirects=False,
     )
+    if r.is_redirect:
+        raise FetchError(f"LTA answered with a redirect (HTTP {r.status_code}); not following it with the key")
     r.raise_for_status()
     return parse_lta(r.json())
 
@@ -334,14 +382,21 @@ def build_lines(minutes_by_no):
     return [service_label(no, minutes_by_no) for no in CONFIG["SERVICES"]]
 
 
+def stale_lines():
+    """What the clocks show once arrivals can't be fetched: the service numbers
+    with "?", so old times never look live."""
+    return [f"{no} ?" for no in CONFIG["SERVICES"]]
+
+
 def push_awtrix(ip, lines):
     url = f"http://{ip}/api/v1/apps/pushed/{_app_path()}"
     payload = {
         "text": "  ".join(lines),
-        "icon": AWTRIX_ICON_NAME,
         "durationMs": CONFIG["AWTRIX_DURATION_MS"],
         "textCase": "asTyped",
     }
+    if ip in _awtrix_icon_ok and awtrix_icon_name():
+        payload["icon"] = awtrix_icon_name()
     r = requests.put(url, json=payload, timeout=CLOCK_TIMEOUT)
     r.raise_for_status()
 
@@ -433,23 +488,52 @@ def clear_all():
 # main loop
 # --------------------------------------------------------------------------
 
-def run_once():
+# Consecutive failed fetches and consecutive empty answers, across polls.
+STATE = {"failures": 0, "empties": 0}
+
+
+def reset_state():
+    STATE.update(failures=0, empties=0)
+
+
+def run_once(dry_run=False):
+    """One poll. Returns the lines pushed, [] when the clocks were cleared, or
+    None when nothing was sent.
+
+    - A failed fetch keeps the last good display for STALE_AFTER_FAILURES - 1
+      polls, then shows "<service> ?" until a fetch works again.
+    - An answer with no time for any service clears the clocks only after
+      CLEAR_AFTER_EMPTY of them in a row (e.g. overnight), so one odd empty
+      response doesn't blank the clocks.
+    """
+    push, clear = (lambda lines: 0, lambda: 0) if dry_run else (push_all, clear_all)
     try:
         minutes_by_no, source = fetch_minutes(CONFIG["BUS_STOP_CODE"])
     except (requests.RequestException, FetchError) as e:
-        warn(f"fetch failed: {e}")
-        return
+        STATE["failures"] += 1
+        warn(f"fetch failed ({STATE['failures']} in a row): {e}")
+        if STATE["failures"] < STALE_AFTER_FAILURES:
+            return None
+        lines = stale_lines()
+        ok = push(lines)
+        log(f"arrivals unavailable - showing stale state on {ok}/{len(CLOCKS)} clocks: {' | '.join(lines)}")
+        return lines
+    STATE["failures"] = 0
 
-    # No data for any service (e.g. overnight when neither 102 nor 136
-    # is running) -> remove the app instead of showing a blank "-- / --".
     if all(minutes_by_no.get(no) is None for no in CONFIG["SERVICES"]):
-        ok = clear_all()
+        STATE["empties"] += 1
+        if STATE["empties"] < CLEAR_AFTER_EMPTY:
+            log(f"no times for any service (via {source}), {STATE['empties']} in a row - keeping the display")
+            return None
+        ok = clear()
         log(f"no scheduled buses (via {source}) - cleared {ok}/{len(CLOCKS)} clocks")
-        return
+        return []
+    STATE["empties"] = 0
 
     lines = build_lines(minutes_by_no)
-    ok = push_all(lines)
-    log(f"pushed via {source} to {ok}/{len(CLOCKS)} clocks: {' | '.join(lines)}")
+    ok = push(lines)
+    log(f"{'would push' if dry_run else 'pushed'} via {source} to {ok}/{len(CLOCKS)} clocks: {' | '.join(lines)}")
+    return lines
 
 
 def _raise_keyboard_interrupt(signum, frame):
@@ -483,14 +567,41 @@ def poll_forever():
         time.sleep(next_tick - now)
 
 
-def main():
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Push next-bus arrival times to Ulanzi clocks (settings in .env).")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="poll once and exit")
+    mode.add_argument("--clear", action="store_true", help="remove the app from every clock and exit")
+    mode.add_argument("--check", action="store_true", help="validate .env and print the settings; no network")
+    mode.add_argument("--dry-run", action="store_true", help="fetch once and print what would be pushed; clocks untouched")
+    return p.parse_args(argv)
+
+
+def describe_config():
+    """The settings with the LTA key reduced to set/unset."""
+    shown = {k: v for k, v in CONFIG.items() if k != "LTA_ACCOUNT_KEY"}
+    shown["LTA_ACCOUNT_KEY"] = "set" if CONFIG["LTA_ACCOUNT_KEY"] else "not set (arrivelah only)"
+    lines = [f"{k} = {v}" for k, v in shown.items()]
+    lines += [f"clock {ip} = {kind}" for ip, kind in CLOCKS.items()]
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     configure()
-    if "--clear" in sys.argv:
+    if args.check:
+        print(describe_config())
+        print("config OK")
+        return
+    if args.clear:
         ok = clear_all()
         log(f"cleared {ok}/{len(CLOCKS)} clocks")
         return
+    if args.dry_run:
+        run_once(dry_run=True)
+        return
     ensure_awtrix_icon()
-    if "--once" in sys.argv:
+    if args.once:
         run_once()
         return
     # launchd / pm2 stop us with SIGTERM: treat it like Ctrl-C so the
