@@ -343,5 +343,6 @@ Open work is tracked as
 [GitHub issues](https://github.com/aashishvanand/ulanzi-sg-bus/issues)
 rather than in a `TODO.md`: one issue per item, each closable on its own.
 For work done in this repo, branch per issue (e.g.
-`privacy/genericize-default-stop` for #3) and reference the issue number
-in the branch/PR so it closes on merge.
+`privacy/genericize-default-stop` for #3) and put a closing keyword such
+as `Closes #3` in the PR description, so merging the PR closes the
+issue (a plain `#3` reference links it but does not close it).
