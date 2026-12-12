@@ -209,7 +209,8 @@ at half a minute instead of two. Minutes are also rounded **up** (see
 real wait. It can't be made perfectly live without either polling every
 few seconds (unnecessary API load) or the clock firmware supporting an
 actual countdown timer (neither AWTRIX NG nor the stock TC002 firmware
-do; see `TODO.md` for the firmware proposal).
+do; see [#5](https://github.com/aashishvanand/ulanzi-sg-bus/issues/5) for
+the firmware proposal).
 
 ## Display format
 
@@ -337,3 +338,10 @@ are valid JSON, and scans the whole git history with
 [Gitleaks](https://github.com/gitleaks/gitleaks) (default rules plus an LTA
 AccountKey rule in `.gitleaks.toml`). Actions are pinned to commit SHAs;
 Dependabot keeps them and the pip pins current.
+
+Open work is tracked as
+[GitHub issues](https://github.com/aashishvanand/ulanzi-sg-bus/issues)
+rather than in a `TODO.md`: one issue per item, each closable on its own.
+For work done in this repo, branch per issue (e.g.
+`privacy/genericize-default-stop` for #3) and reference the issue number
+in the branch/PR so it closes on merge.
