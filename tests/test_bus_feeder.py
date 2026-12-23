@@ -579,6 +579,14 @@ def test_a_failed_icon_check_drops_the_icon_and_is_retried(tc001):
     assert "icon" in tc001.pushes[-1]
 
 
+@pytest.mark.parametrize("files", [None, 5, [{"name": ["x"]}]])
+def test_an_odd_files_answer_means_text_only_not_a_crash(tc001, monkeypatch, files):
+    monkeypatch.setattr(bf.requests, "get", lambda url, **kw: tc001._answer({"files": files}))
+    bf.ensure_awtrix_icon()  # runs at startup, outside the poll loop's catch-all
+    assert bf.push_all(FRAME) == 1
+    assert "icon" not in tc001.pushes[-1]
+
+
 # ---- Retry-After -------------------------------------------------------------
 
 def test_a_long_retry_after_does_not_delay_the_call():

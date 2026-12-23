@@ -308,7 +308,7 @@ def ensure_awtrix_icon_on(ip):
             log(f"uploaded {name}.gif to AWTRIX clock ({ip})")
         _awtrix_icon_ok.add(ip)
         _awtrix_icon_due[ip] = time.monotonic() + ICON_RECHECK_SECONDS
-    except (requests.RequestException, OSError, ValueError, AttributeError) as e:
+    except (requests.RequestException, OSError, ValueError, AttributeError, TypeError) as e:
         _awtrix_icon_ok.discard(ip)
         _awtrix_icon_due[ip] = time.monotonic() + ICON_RETRY_SECONDS
         warn(f"could not ensure AWTRIX icon on {ip}, pushing text only: {e}")
