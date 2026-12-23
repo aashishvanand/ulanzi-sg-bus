@@ -73,6 +73,10 @@ TC002_MAX_SERVICES = 2  # the 16-px-high panel has two text lines
 STALE_AFTER_FAILURES = 2
 CLEAR_AFTER_EMPTY = 2
 
+# The keep path (one empty answer) sends nothing, so an app must outlive two poll
+# intervals plus a slow cycle: both APIs timing out with their retry, then a push.
+LIFETIME_MARGIN_SECONDS = 40
+
 # ETA display: "ARR" at ARRIVING_SECONDS or less, otherwise whole minutes
 # rounded UP, so the display never understates the wait (it only ages, i.e.
 # overstates it, between polls). Up to ARRIVALS_SHOWN arrivals per service.
@@ -169,6 +173,7 @@ def _bool_env(env, name, default):
 def load_config(env):
     """Build and validate (CONFIG, CLOCKS) from an environment mapping."""
     poll = _int_env(env, "POLL_SECONDS", 30)
+    min_lifetime = 2 * poll + LIFETIME_MARGIN_SECONDS
     cfg = {
         "BUS_STOP_CODE": env.get("BUS_STOP_CODE", "64409").strip(),  # Blk 477A Upp Serangoon Rd
         "SERVICES": [s.strip() for s in env.get("SERVICES", "102,136").split(",") if s.strip()],
@@ -178,15 +183,15 @@ def load_config(env):
         "TC002_DURATION": _int_env(env, "TC002_DURATION", 10),  # seconds
         # AWTRIX NG removes a pushed app this long after its last push, so the
         # clocks blank instead of showing old times if this host dies.
-        "LIFETIME_SECONDS": _int_env(env, "LIFETIME_SECONDS", 5 * poll),
+        "LIFETIME_SECONDS": _int_env(env, "LIFETIME_SECONDS", max(5 * poll, min_lifetime)),
         "QUIET_HOURS": parse_quiet_hours(env.get("QUIET_HOURS", "")),
         "ARRIVELAH_FALLBACK": _bool_env(env, "ARRIVELAH_FALLBACK", True),
         "LTA_ACCOUNT_KEY": (env.get("AccountKey") or "").strip() or None,
     }
-    if cfg["LIFETIME_SECONDS"] < 2 * poll:
+    if cfg["LIFETIME_SECONDS"] < min_lifetime:
         raise SystemExit(
-            f"LIFETIME_SECONDS: must be at least 2 x POLL_SECONDS ({2 * poll}) so one slow poll "
-            f"doesn't blank the clocks, got {cfg['LIFETIME_SECONDS']}"
+            f"LIFETIME_SECONDS: must be at least 2 x POLL_SECONDS + {LIFETIME_MARGIN_SECONDS} ({min_lifetime}) so one "
+            f"empty answer or slow poll doesn't blank the clocks, got {cfg['LIFETIME_SECONDS']}"
         )
     if not cfg["ARRIVELAH_FALLBACK"] and not cfg["LTA_ACCOUNT_KEY"]:
         raise SystemExit("ARRIVELAH_FALLBACK=off needs an LTA AccountKey in .env (there'd be no data source)")
@@ -711,20 +716,22 @@ def reset_state():
     STATE.update(failures=0, empties=0, last=None)
 
 
-def next_frame():
+def next_frame(clear_after=CLEAR_AFTER_EMPTY):
     """Fetch and decide what to show: ("push", frame), ("clear", None) or
     ("keep", None), plus a log note.
 
     - A failed fetch shows the last good times in the stale color; from the
       STALE_AFTER_FAILURES-th failure in a row, "<service> ?" in red.
     - An answer with no time for any service clears the clocks only after
-      CLEAR_AFTER_EMPTY of them in a row (e.g. overnight), so one odd empty
-      response doesn't blank the clocks.
+      clear_after of them in a row (e.g. overnight), so one odd empty response
+      doesn't blank the clocks. A failed fetch in between restarts the count.
+      Single runs (--once) pass 1: they have no later poll to confirm with.
     """
     try:
         etas_by_no, source = fetch_etas(CONFIG["BUS_STOP_CODE"])
     except (requests.RequestException, FetchError) as e:
         STATE["failures"] += 1
+        STATE["empties"] = 0
         warn(f"fetch failed ({STATE['failures']} in a row): {e}")
         if STATE["failures"] < STALE_AFTER_FAILURES:
             if STATE["last"] is None:
@@ -735,7 +742,7 @@ def next_frame():
 
     if not any(etas_by_no.get(no) for no in CONFIG["SERVICES"]):
         STATE["empties"] += 1
-        if STATE["empties"] < CLEAR_AFTER_EMPTY:
+        if STATE["empties"] < clear_after:
             return "keep", None, f"no times for any service (via {source}), {STATE['empties']} in a row - keeping the display"
         STATE["last"] = None
         return "clear", None, f"no scheduled buses (via {source})"
@@ -746,10 +753,10 @@ def next_frame():
     return "push", frame, f"via {source}"
 
 
-def run_once(dry_run=False):
+def run_once(dry_run=False, clear_after=CLEAR_AFTER_EMPTY):
     """One poll. Returns the frame pushed, None when the clocks were cleared
     or nothing was sent."""
-    action, frame, note = next_frame()
+    action, frame, note = next_frame(clear_after)
     if action == "keep":
         log(note)
         return None
@@ -827,10 +834,10 @@ def main(argv=None):
         log(f"cleared {ok}/{len(CLOCKS)} clocks")
         return
     if args.dry_run:
-        run_once(dry_run=True)
+        run_once(dry_run=True, clear_after=1)
         return
     if args.preview:
-        action, frame, note = next_frame()
+        action, frame, note = next_frame(clear_after=1)
         if action != "push":
             print(f"{note}: the clocks would {'be cleared' if action == 'clear' else 'keep their display'}")
             return
@@ -838,7 +845,7 @@ def main(argv=None):
         return
     ensure_awtrix_icon()
     if args.once:
-        run_once()
+        run_once(clear_after=1)
         return
     # launchd / pm2 stop us with SIGTERM: treat it like Ctrl-C so the
     # clocks get cleared instead of being left showing stale times.

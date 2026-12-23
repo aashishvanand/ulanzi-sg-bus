@@ -27,7 +27,8 @@
             { "name": "CLOCK_IP", "type": "string", "value": "YOUR_CLOCK_IP" },
             { "name": "CLOCK2_IP", "type": "string", "value": "YOUR_CLOCK2_IP" },
             { "name": "APP_NAME", "type": "string", "value": "sgbus" },
-            { "name": "ARRIVELAH_FALLBACK", "type": "string", "value": "true" }
+            { "name": "ARRIVELAH_FALLBACK", "type": "string", "value": "true" },
+            { "name": "POLL_SECONDS", "type": "string", "value": "30" }
           ]
         }
       },
@@ -159,7 +160,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// No icon in this public template (see README.md — the deployed icon is\n// a trademarked mark, gitignored, not shippable here). Add `icon: '<id>'`\n// once you've uploaded your own icon to the AWTRIX clock's /ICONS folder.\n// lifetimeMs: the clock drops the app 2.5 min (5 polls) after the last push,\n// so a dead n8n host blanks it instead of leaving old times up.\nreturn [{ json: {\n  text: $json.lines.join('  '),\n  textColor: $json.color,\n  durationMs: 8000,\n  lifetimeMs: 150000,\n  textCase: 'asTyped'\n} }];"
+        "jsCode": "// No icon in this public template (see README.md — the deployed icon is\n// a trademarked mark, gitignored, not shippable here). Add `icon: '<id>'`\n// once you've uploaded your own icon to the AWTRIX clock's /ICONS folder.\n// lifetimeMs: the clock drops the app this long after the last push (5 polls,\n// 2.5 min by default), so a dead n8n host blanks it instead of leaving old times\n// up. Keep POLL_SECONDS in the Config node equal to the Every 30s interval.\nconst poll = Number($('Config (edit per location)').first().json.POLL_SECONDS) || 30;\nreturn [{ json: {\n  text: $json.lines.join('  '),\n  textColor: $json.color,\n  durationMs: 8000,\n  lifetimeMs: Math.max(5 * poll, 2 * poll + 40) * 1000,\n  textCase: 'asTyped'\n} }];"
       },
       "name": "Build Payload AWTRIX",
       "type": "n8n-nodes-base.code",
@@ -169,7 +170,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const { lines, colors } = $json;\n// TC002 runs AWTRIX NG: a `layout` uses the full 52x16 panel (a plain\n// text/icon payload would be drawn at double size on a 26x8 grid). No\n// inline icon in this public template (see README.md). If you add one, put\n// an { id: 'icon', box: [0, 0, 16, 16], icon: 'data:image/gif;base64,...' }\n// region first and move the text boxes to x 18, width 34.\nconst regions = lines.slice(0, 2).map((text, i) =>\n  ({ id: `line${i + 1}`, box: [0, 8 * i, 52, 8], text, color: colors[i], align: 'start' }));\n// lifetimeMs: dropped 2.5 min after the last push if n8n stops (see Build Payload AWTRIX).\nreturn [{ json: { durationMs: 10000, lifetimeMs: 150000, layout: { version: 1, regions } } }];"
+        "jsCode": "const { lines, colors } = $json;\n// TC002 runs AWTRIX NG: a `layout` uses the full 52x16 panel (a plain\n// text/icon payload would be drawn at double size on a 26x8 grid). No\n// inline icon in this public template (see README.md). If you add one, put\n// an { id: 'icon', box: [0, 0, 16, 16], icon: 'data:image/gif;base64,...' }\n// region first and move the text boxes to x 18, width 34.\nconst regions = lines.slice(0, 2).map((text, i) =>\n  ({ id: `line${i + 1}`, box: [0, 8 * i, 52, 8], text, color: colors[i], align: 'start' }));\n// lifetimeMs: dropped 5 polls after the last push if n8n stops (see Build Payload AWTRIX).\nconst poll = Number($('Config (edit per location)').first().json.POLL_SECONDS) || 30;\nreturn [{ json: { durationMs: 10000, lifetimeMs: Math.max(5 * poll, 2 * poll + 40) * 1000, layout: { version: 1, regions } } }];"
       },
       "name": "Build Payload TC002",
       "type": "n8n-nodes-base.code",
@@ -249,7 +250,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// No arrivals this run: both sources failed, or LTA failed with the arrivelah\n// fallback off. First failure: the last good times in amber, so they don't\n// look live. From the second: \"<service> ?\" in red. A working fetch resets\n// this in Build Lines.\nconst STALE = '#FFB300', FAILED = '#FF1744';\nconst state = $getWorkflowStaticData('global');\nstate.failures = (state.failures || 0) + 1;\nif (state.failures < 2) {\n  if (!state.last) return [];\n  const lines = state.last.lines;\n  return [{ json: { lines, colors: lines.map(() => STALE), color: STALE, source: 'stale', hasAnyData: true } }];\n}\nconst cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nconst lines = services.map(no => `${no} ?`);\nreturn [{ json: { lines, colors: lines.map(() => FAILED), color: FAILED, source: 'failed', hasAnyData: true } }];"
+        "jsCode": "// No arrivals this run: both sources failed, or LTA failed with the arrivelah\n// fallback off. First failure: the last good times in amber, so they don't\n// look live. From the second: \"<service> ?\" in red. A working fetch resets\n// this in Build Lines.\nconst STALE = '#FFB300', FAILED = '#FF1744';\nconst state = $getWorkflowStaticData('global');\nstate.failures = (state.failures || 0) + 1;\nstate.empties = 0;  // two empty answers count only when nothing failed in between\nif (state.failures < 2) {\n  if (!state.last) return [];\n  const lines = state.last.lines;\n  return [{ json: { lines, colors: lines.map(() => STALE), color: STALE, source: 'stale', hasAnyData: true } }];\n}\nconst cfg = $('Config (edit per location)').first().json;\nconst services = cfg.SERVICES.split(',').map(s => s.trim()).filter(Boolean);\nconst lines = services.map(no => `${no} ?`);\nreturn [{ json: { lines, colors: lines.map(() => FAILED), color: FAILED, source: 'failed', hasAnyData: true } }];"
       },
       "name": "Stale State",
       "type": "n8n-nodes-base.code",

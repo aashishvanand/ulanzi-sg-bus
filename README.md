@@ -98,7 +98,8 @@ one is wrong. A TC002 (either kind) shows two lines, so more than two
   `136 ?` in red until a fetch works again.
 - An answer with no time for any service clears the clocks only after two
   such answers in a row (e.g. overnight), so one odd empty response doesn't
-  blank them.
+  blank them. A failed fetch in between restarts the count. `--once` has no
+  later poll to confirm with, so it clears on the first empty answer.
 - If the feeder or n8n host itself dies, AWTRIX NG removes the app by itself
   `LIFETIME_SECONDS` after the last push (`lifetimeMs`, default 5 polls =
   2.5 min), so old times never sit on the clock. The stock TC002 firmware
@@ -126,7 +127,7 @@ Config is via environment variables (all optional, shown with defaults):
 | `AWTRIX_DURATION_MS` | `8000` | how long the AWTRIX NG clock shows the app per cycle |
 | `TC002_DURATION` | `10` | same, in seconds, for a TC002 |
 | `QUIET_HOURS` | — (off) | e.g. `01:00-05:30` (local time, may cross midnight): clear the clocks once and skip LTA calls inside the window |
-| `LIFETIME_SECONDS` | 5 × `POLL_SECONDS` | AWTRIX NG drops the app this long after the last push (at least 2 × `POLL_SECONDS`) |
+| `LIFETIME_SECONDS` | 5 × `POLL_SECONDS` | AWTRIX NG drops the app this long after the last push (at least 2 × `POLL_SECONDS` + 40 s, so one empty answer or slow poll can't blank it) |
 | `ARRIVELAH_FALLBACK` | `on` | `off` = LTA only, never query arrivelah (needs `AccountKey`) |
 
 `AccountKey` and the variables above are read from `.env` (via
@@ -183,8 +184,9 @@ Two ways to run this on a schedule:
    `n8n_bus_workflow.json` if you're starting fresh. Either way, pick
    the Header Auth credential on the LTA node after import. Regenerate
    the `.local.json` any time the public one changes by copying it and
-   substituting your clock IPs. Change the interval on the **Every 30s**
-   node if you want a different polling cadence.
+   substituting your clock IPs. For a different polling cadence, change
+   the interval on the **Every 30s** node and set `POLL_SECONDS` in the
+   **Config** node to the same number: the apps' `lifetimeMs` comes from it.
 
 ### Why the clock sometimes reads a couple minutes off from MyTransport
 

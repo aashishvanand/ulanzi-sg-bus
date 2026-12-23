@@ -261,7 +261,10 @@ def test_lifetime_must_outlast_a_slow_poll():
     cfg, _ = bf.load_config({**BASE_ENV, "POLL_SECONDS": "60"})
     assert cfg["LIFETIME_SECONDS"] == 300
     with pytest.raises(SystemExit, match="LIFETIME_SECONDS"):
-        bf.load_config({**BASE_ENV, "LIFETIME_SECONDS": "59"})
+        bf.load_config({**BASE_ENV, "LIFETIME_SECONDS": "99"})
+    assert bf.load_config({**BASE_ENV, "LIFETIME_SECONDS": "100"})[0]["LIFETIME_SECONDS"] == 100
+    # a short poll's default still covers a skipped push plus a slow cycle
+    assert bf.load_config({**BASE_ENV, "POLL_SECONDS": "5"})[0]["LIFETIME_SECONDS"] == 50
 
 
 def test_run_once_survives_total_fetch_failure(monkeypatch):
@@ -339,6 +342,26 @@ def test_one_empty_answer_keeps_the_display_two_clear_it(monkeypatch, clocks):
     monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [420]}, "lta"))
     assert bf.run_once()["lines"] == ["102 7M", "136 --"]
     assert bf.STATE["empties"] == 0
+
+
+def test_a_failed_fetch_restarts_the_empty_count(monkeypatch, clocks):
+    def empty(code):
+        return {"102": []}, "lta"
+
+    for fetch in (empty, _fail, empty):
+        monkeypatch.setattr(bf, "fetch_etas", fetch)
+        bf.run_once()
+    assert clocks["clear"] == 0
+    bf.run_once()  # the second empty answer in a row
+    assert clocks["clear"] == 1
+
+
+def test_once_clears_on_the_first_empty_answer(monkeypatch, clocks):
+    monkeypatch.setattr(bf, "configure", lambda: None)
+    monkeypatch.setattr(bf, "ensure_awtrix_icon", lambda: None)
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": []}, "lta"))
+    bf.main(["--once"])
+    assert clocks["clear"] == 1
 
 
 def test_dry_run_touches_no_clock(monkeypatch, clocks):

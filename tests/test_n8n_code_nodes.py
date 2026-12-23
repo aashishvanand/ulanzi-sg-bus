@@ -26,8 +26,8 @@ def code(wf, node):
     return next(n for n in wf["nodes"] if n["name"] == node)["parameters"]["jsCode"]
 
 
-def run(js, json_in, state=None):
-    out = subprocess.run(["node", str(RUNNER)], input=json.dumps({"code": js, "json": json_in, "config": CONFIG,
+def run(js, json_in, state=None, config=None):
+    out = subprocess.run(["node", str(RUNNER)], input=json.dumps({"code": js, "json": json_in, "config": config or CONFIG,
                                                                   "state": state or {}}),
                          capture_output=True, text=True, timeout=20, check=True)
     return json.loads(out.stdout)
@@ -160,6 +160,26 @@ def test_payloads_carry_colors_and_lifetime(wf):
         assert [t["color"] for t in tc002["text"]] == frame["colors"]
 
 
+@needs_node
+@pytest.mark.parametrize("poll", [5, 30, 120])
+def test_lifetime_follows_the_poll_interval_like_python(wf, poll):
+    cfg, _ = bf.load_config({"CLOCKS": "10.0.0.1=awtrix", "POLL_SECONDS": str(poll)})
+    frame = {"lines": ["102 4M"], "colors": ["#FFFFFF"], "color": "#FFFFFF"}
+    for node in ("Build Payload AWTRIX", "Build Payload TC002"):
+        out = run(code(wf, node), frame, config={**CONFIG, "POLL_SECONDS": str(poll)})["result"][0]["json"]
+        if "text" in out and isinstance(out["text"], list):  # stock firmware: no TTL there
+            continue
+        assert out["lifetimeMs"] == cfg["LIFETIME_SECONDS"] * 1000, node
+
+
+@needs_node
+def test_a_failed_run_restarts_the_empty_count(wf):
+    empty = {"etasByNo": {}, "source": "lta"}
+    state = run(code(wf, "Build Lines"), empty)["state"]
+    state = run(code(wf, "Stale State"), {}, state)["state"]
+    assert run(code(wf, "Build Lines"), empty, state)["result"] == []
+
+
 # ---- structure ---------------------------------------------------------------
 
 def nodes(wf):
@@ -189,6 +209,18 @@ def test_worst_case_run_ends_before_the_next_trigger(wf):
     timeout = wf["settings"]["executionTimeout"]
     interval = n["Every 30s"]["parameters"]["rule"]["interval"][0]["secondsInterval"]
     assert worst < timeout < interval, (worst, timeout, interval)
+
+
+def test_config_poll_seconds_matches_the_trigger(wf):
+    config = nodes(wf)["Config (edit per location)"]["parameters"]["assignments"]["assignments"]
+    interval = nodes(wf)["Every 30s"]["parameters"]["rule"]["interval"][0]["secondsInterval"]
+    assert {a["name"]: a["value"] for a in config}["POLL_SECONDS"] == str(interval)
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_templates_have_no_lta_key_field(name):
+    # The key belongs in an n8n Header Auth credential, never in the workflow, not even as an empty field.
+    assert "LTA_ACCOUNT_KEY" not in (ROOT / name).read_text()
 
 
 def test_lta_request_does_not_follow_redirects(wf):
