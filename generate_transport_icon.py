@@ -19,6 +19,8 @@ reads as an unrecognizable scribble or collapses into a plain cross.
 Outputs:
   icons/transport_icon_8.gif   - 8x8, for AWTRIX NG
   icons/transport_icon_16.gif  - 16x16, for TC002
+
+Needs Pillow, pinned in requirements-dev.txt (the feeder itself doesn't use it).
 """
 import os
 
@@ -26,7 +28,6 @@ from PIL import Image
 
 SRC = os.path.join(os.path.dirname(__file__), "icon.jpeg")
 OUT_DIR = os.path.join(os.path.dirname(__file__), "icons")
-os.makedirs(OUT_DIR, exist_ok=True)
 
 MARK_COLOR = (255, 209, 77)  # flattened yellow used for the mark itself
 BG = (0, 0, 0)  # black, to blend with the clock panel's background
@@ -135,7 +136,12 @@ def render_hand_grid(grid):
     return img.quantize(colors=2, dither=Image.Dither.NONE)
 
 
-if __name__ == "__main__":
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
     render_hand_grid(ICON_8_GRID).save(os.path.join(OUT_DIR, "transport_icon_8.gif"), format="GIF")
     render(16, preserve_aspect=True).save(os.path.join(OUT_DIR, "transport_icon_16.gif"), format="GIF")
     print("wrote icons/transport_icon_8.gif and icons/transport_icon_16.gif")
+
+
+if __name__ == "__main__":
+    main()

@@ -100,6 +100,12 @@ one is wrong. A TC002 (either kind) shows two lines, so more than two
   such answers in a row (e.g. overnight), so one odd empty response doesn't
   blank them. A failed fetch in between restarts the count. `--once` has no
   later poll to confirm with, so it clears on the first empty answer.
+- To be told about it, set `HEALTHCHECK_URL` (feeder: `.env`, n8n: **Config**
+  node) to the ping URL of an uptime monitor such as healthchecks.io. It gets
+  a plain GET after each cycle that got an answer from LTA or arrivelah, and
+  in quiet hours, so the monitor can alert when the pings stop. It says
+  nothing about the clocks themselves. The ping carries no LTA key and no stop
+  code. Off by default.
 - If the feeder or n8n host itself dies, AWTRIX NG removes the app by itself
   `LIFETIME_SECONDS` after the last push (`lifetimeMs`, default 5 polls =
   2.5 min), so old times never sit on the clock. The stock TC002 firmware
@@ -112,6 +118,9 @@ one is wrong. A TC002 (either kind) shows two lines, so more than two
 
 - TC001 (`awtrix`): if `icons/transport_icon_8.gif` is missing, or its upload
   to the clock failed, the push is text only (no `icon` field).
+  The feeder checks the clock again when it comes back after a failed push,
+  hourly, and 5 minutes after a failed check, so a clock that was off at
+  startup or was reset gets its icon back.
 - TC002 (`awtrix_tc002`, `ulanzi_tc002`): if `icons/transport_icon_16.gif` is
   missing, the push has no icon and the text uses the full width.
 
@@ -129,6 +138,7 @@ Config is via environment variables (all optional, shown with defaults):
 | `QUIET_HOURS` | — (off) | e.g. `01:00-05:30` (local time, may cross midnight): clear the clocks once and skip LTA calls inside the window |
 | `LIFETIME_SECONDS` | 5 × `POLL_SECONDS` | AWTRIX NG drops the app this long after the last push (at least 2 × `POLL_SECONDS` + 40 s, so one empty answer or slow poll can't blank it) |
 | `ARRIVELAH_FALLBACK` | `on` | `off` = LTA only, never query arrivelah (needs `AccountKey`) |
+| `HEALTHCHECK_URL` | — (off) | uptime-monitor URL to ping after each good poll |
 
 `AccountKey` and the variables above are read from `.env` (via
 `python-dotenv`) — see **Data source** above.
@@ -143,6 +153,21 @@ Two ways to run this on a schedule:
    SIGTERM (what launchd and pm2 send) or Ctrl-C clears the clocks first.
    A bad response or a dead clock logs a warning and the loop keeps
    going; clocks are pushed in parallel with a 3 s timeout each.
+
+   Example service files are in [`deploy/`](deploy/). Both set
+   `TZ=Asia/Singapore`, because `QUIET_HOURS` uses the host's local time: on
+   a host or container running in UTC the window would be 8 hours off. Edit
+   the paths in the file first, then:
+
+   ```bash
+   # macOS (launchd): deploy/com.example.sgbus.plist
+   cp deploy/com.example.sgbus.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.sgbus.plist
+
+   # Linux (systemd): deploy/sgbus.service
+   sudo cp deploy/sgbus.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now sgbus
+   ```
 2. **n8n** (what the author runs): reimplements the exact same fetch
    → normalize → build-lines → push-to-both-clocks pipeline as JS Code
    nodes, on a **Schedule Trigger (every 30 seconds)**, workflow
@@ -155,8 +180,8 @@ Two ways to run this on a schedule:
 
    **Runs can't overlap.** Every HTTP node has a timeout: 5 s for LTA (no
    retry, the fallback is the retry), 5 s twice with 0.5 s between for
-   arrivelah, 3 s per clock. Every request timing out on the longest path
-   costs 21.5 s, the workflow's **execution timeout** is 25 s, and the trigger
+   arrivelah, 3 s per clock, 2 s for the optional healthcheck ping. Every
+   request timing out on the longest path costs 23.5 s, the workflow's **execution timeout** is 25 s, and the trigger
    fires every 30 s. `tests/test_n8n_code_nodes.py` checks that budget, so
    raising a timeout in the JSON fails CI. n8n caps the execution timeout at
    `EXECUTIONS_TIMEOUT_MAX` (default 1 h), so 25 s is allowed as-is. After
@@ -232,6 +257,11 @@ Two lines (one scrolling line on the TC001), e.g.:
   (Seconds are rounded half up first, the same in Python and JavaScript.)
 - **Rows never reorder**: services stay in `SERVICES` order. The soonest
   one is shown in green instead.
+- **`~`** instead of the space (`102~4/12`): the *next* bus isn't tracked
+  live, its time is only an estimate from the timetable (`Monitored` is `0`
+  in LTA's answer, `monitored` in arrivelah's). It replaces the space so the
+  line stays as wide and still fits a TC002. A later bus that is
+  timetable-only is not marked until it becomes the next one.
 - **`--`**: that service has no prediction right now.
 
 Each state has its own color (the TC001 shows one color for its whole
@@ -284,7 +314,9 @@ arrival times, generated from a reference photo (`icon.jpeg`) via
 used here only for a personal display. `icon.jpeg`,
 `icons/transport_icon_8.gif`, and `icons/transport_icon_16.gif` are all
 gitignored. On a fresh clone `bus_feeder.py` pushes text only until you
-drop in your own `icon.jpeg` and run `python3 generate_transport_icon.py`.
+drop in your own `icon.jpeg` and run the generator, which needs Pillow
+(`venv/bin/pip install -r requirements-dev.txt`, then
+`venv/bin/python3 generate_transport_icon.py`).
 The public n8n templates are text-only too (no icon reference at all,
 since there's no safe default to ship).
 
