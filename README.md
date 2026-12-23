@@ -46,7 +46,11 @@ list), the script falls back to
 **[arrivelah2.busrouter.sg](https://github.com/cheeaun/arrivelah)**, a
 free, no-key proxy in front of the same underlying API — no manual
 intervention needed, it just logs a warning and keeps the display running
-off the mirror until LTA is reachable again.
+off the mirror until LTA is reachable again. arrivelah never sees your
+LTA key, but it does see which stop you query; set `ARRIVELAH_FALLBACK=off`
+(feeder) or `ARRIVELAH_FALLBACK` to `false` in the n8n **Config** node to
+use LTA only. With the fallback off, an LTA failure goes straight to the
+stale/failed states below.
 
 ## Supported clocks
 
@@ -57,27 +61,59 @@ in `CLOCKS`; for n8n, import the workflow file that matches your TC002:
 |---|---|---|---|
 | TC001 (or any 32×8) on AWTRIX NG | `awtrix` | `PUT /api/v1/apps/pushed/<name>` `{"text", "icon", "durationMs", "textCase"}`, `DELETE /api/v1/apps/<name>` to clear | both |
 | TC002 on AWTRIX NG 1.2.2+ (recommended) | `awtrix_tc002` | same API, sent as a full-panel `layout`: icon in `[0,0,16,16]`, one service per line in `[18,0,34,8]` / `[18,8,34,8]` | `n8n_bus_workflow.json` |
-| TC002 on the stock Ulanzi firmware | `ulanzi_tc002` | `POST /api/custom?name=<name>` `{"duration", "text":[...], "image":[...]}`, `POST {}` to clear | `n8n_bus_workflow.ulanzi-firmware.json` |
+| TC002 on the stock Ulanzi firmware (**experimental**) | `ulanzi_tc002` | `POST /api/custom?name=<name>` `{"duration", "text":[...], "image":[...]}`, `POST {}` to clear | `n8n_bus_workflow.ulanzi-firmware.json` |
 
 A TC002 on AWTRIX NG would draw a plain text/icon payload at double size on a
-26×8 grid, hence the `layout`. The stock-firmware path is no longer tested
-against a live clock (the author's TC002 now runs AWTRIX NG) but is kept as it
-worked.
+26×8 grid, hence the `layout`.
+
+**The stock-firmware path is experimental.** It is no longer tested against a
+live clock (the author's TC002 now runs AWTRIX NG); it is kept because it
+worked, and its payload is covered by unit tests only. That firmware also has
+no `lifetimeMs`, so if the feeder host dies the last push stays on screen.
+Prefer AWTRIX NG on a TC002.
 
 ## Usage
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 
-venv/bin/python3 bus_feeder.py --once     # single push, then exit
-venv/bin/python3 bus_feeder.py            # poll loop (every 30s by default)
-venv/bin/python3 bus_feeder.py --clear    # remove the app from every clock
+cp .env.example .env                        # then fill it in
+venv/bin/python3 bus_feeder.py --check      # validate .env and print the settings (no network)
+venv/bin/python3 bus_feeder.py --dry-run    # fetch once, print what would be pushed, touch no clock
+venv/bin/python3 bus_feeder.py --preview    # fetch once, draw both clock layouts in the terminal
+venv/bin/python3 bus_feeder.py --once       # single push, then exit
+venv/bin/python3 bus_feeder.py              # poll loop (every 30s by default)
+venv/bin/python3 bus_feeder.py --clear      # remove the app from every clock
 ```
 
 Config is validated at startup: a malformed `BUS_STOP_CODE`, `SERVICES`,
 `APP_NAME`, `CLOCKS` entry or `QUIET_HOURS` exits with an error saying which
-one is wrong. Missing icon files are not an error; the clock just gets a
-push with no icon.
+one is wrong. A TC002 (either kind) shows two lines, so more than two
+`SERVICES` with a TC002 in `CLOCKS` is an error too.
+
+**When the data goes away** (see **Display format** for the colors):
+
+- If both LTA and arrivelah fail, the clocks show the last good times in
+  amber for one poll; from the second failed poll on they show `102 ?` /
+  `136 ?` in red until a fetch works again.
+- An answer with no time for any service clears the clocks only after two
+  such answers in a row (e.g. overnight), so one odd empty response doesn't
+  blank them. A failed fetch in between restarts the count. `--once` has no
+  later poll to confirm with, so it clears on the first empty answer.
+- If the feeder or n8n host itself dies, AWTRIX NG removes the app by itself
+  `LIFETIME_SECONDS` after the last push (`lifetimeMs`, default 5 polls =
+  2.5 min), so old times never sit on the clock. The stock TC002 firmware
+  has no such timer.
+- The n8n workflows do the same (the **Stale State** node and **Build
+  Lines**, counting with workflow static data, which n8n keeps for active
+  production executions only, not for manual test runs).
+
+**Missing icon files** never stop a push:
+
+- TC001 (`awtrix`): if `icons/transport_icon_8.gif` is missing, or its upload
+  to the clock failed, the push is text only (no `icon` field).
+- TC002 (`awtrix_tc002`, `ulanzi_tc002`): if `icons/transport_icon_16.gif` is
+  missing, the push has no icon and the text uses the full width.
 
 Config is via environment variables (all optional, shown with defaults):
 
@@ -91,6 +127,8 @@ Config is via environment variables (all optional, shown with defaults):
 | `AWTRIX_DURATION_MS` | `8000` | how long the AWTRIX NG clock shows the app per cycle |
 | `TC002_DURATION` | `10` | same, in seconds, for a TC002 |
 | `QUIET_HOURS` | — (off) | e.g. `01:00-05:30` (local time, may cross midnight): clear the clocks once and skip LTA calls inside the window |
+| `LIFETIME_SECONDS` | 5 × `POLL_SECONDS` | AWTRIX NG drops the app this long after the last push (at least 2 × `POLL_SECONDS` + 40 s, so one empty answer or slow poll can't blank it) |
+| `ARRIVELAH_FALLBACK` | `on` | `off` = LTA only, never query arrivelah (needs `AccountKey`) |
 
 `AccountKey` and the variables above are read from `.env` (via
 `python-dotenv`) — see **Data source** above.
@@ -111,13 +149,23 @@ Two ways to run this on a schedule:
    **"SG Bus - Next Arrival (102/136)"**. LTA DataMall is the primary
    fetch node, with the same arrivelah2.busrouter.sg fallback wired in
    via the HTTP node's `onError: continueErrorOutput` branch (also taken
-   when LTA answers without a `Services` list). Every HTTP node has a
-   timeout (8 s for the APIs, 3 s for the clocks), so a hung request can't
-   pile up executions behind the 30 s trigger. The fetch nodes retry once.
-   A failed clear (e.g. app already gone) doesn't fail the run.
+   when LTA answers without a `Services` list), behind the **Arrivelah
+   Fallback On?** switch. The LTA node doesn't follow redirects, so the key
+   header is never sent to another host.
+
+   **Runs can't overlap.** Every HTTP node has a timeout: 5 s for LTA (no
+   retry, the fallback is the retry), 5 s twice with 0.5 s between for
+   arrivelah, 3 s per clock. Every request timing out on the longest path
+   costs 21.5 s, the workflow's **execution timeout** is 25 s, and the trigger
+   fires every 30 s. `tests/test_n8n_code_nodes.py` checks that budget, so
+   raising a timeout in the JSON fails CI. n8n caps the execution timeout at
+   `EXECUTIONS_TIMEOUT_MAX` (default 1 h), so 25 s is allowed as-is. After
+   import, check **Workflow settings → Timeout Workflow** shows 25 s.
+   A failed push or clear (e.g. app already gone, clock off) doesn't fail the run.
 
    After import:
-   - Set `CLOCK_IP` (TC001) and `CLOCK2_IP` (TC002) in the **Config** node.
+   - Set `CLOCK_IP` (TC001) and `CLOCK2_IP` (TC002) in the **Config** node,
+     and `ARRIVELAH_FALLBACK` to `false` if you want LTA only.
    - The LTA key is **not** stored in the workflow. Create an n8n
      credential of type **Header Auth** with name `AccountKey` and your
      key as the value, then select it on the **Fetch LTA Bus Arrival**
@@ -136,8 +184,9 @@ Two ways to run this on a schedule:
    `n8n_bus_workflow.json` if you're starting fresh. Either way, pick
    the Header Auth credential on the LTA node after import. Regenerate
    the `.local.json` any time the public one changes by copying it and
-   substituting your clock IPs. Change the interval on the **Every 30s**
-   node if you want a different polling cadence.
+   substituting your clock IPs. For a different polling cadence, change
+   the interval on the **Every 30s** node and set `POLL_SECONDS` in the
+   **Config** node to the same number: the apps' `lifetimeMs` comes from it.
 
 ### Why the clock sometimes reads a couple minutes off from MyTransport
 
@@ -157,20 +206,52 @@ matched the expected minutes exactly at the moment it was fetched.
 
 Fix: dropped the interval to **30 seconds** (LTA's own feed refreshes
 every 20s, so this stays well within that), capping worst-case staleness
-at half a minute instead of two. It can't be made perfectly live without
-either polling every few seconds (unnecessary API load) or the clock
-firmware supporting an actual countdown timer (neither AWTRIX NG nor the
-stock TC002 firmware do).
+at half a minute instead of two. Minutes are also rounded **up** (see
+**Display format**), so a fresh push never shows less time than the
+real wait. It can't be made perfectly live without either polling every
+few seconds (unnecessary API load) or the clock firmware supporting an
+actual countdown timer (neither AWTRIX NG nor the stock TC002 firmware
+do; see [#5](https://github.com/aashishvanand/ulanzi-sg-bus/issues/5) for
+the firmware proposal).
 
 ## Display format
 
-Two lines, e.g.:
+Two lines (one scrolling line on the TC001), e.g.:
 ```
-102 4MIN
-136 18MIN
+102 4/12
+136 ARR/9
 ```
-`ARR` when a bus is arriving/at the stop (matches MyTransport's own "Arr"
-wording), `--` when one service has no arrival data.
+
+- **Next two buses** per service, in minutes: `4/12`. LTA's `NextBus`,
+  `NextBus2` and `NextBus3` (arrivelah's `next`, `next2`, `next3`) are
+  sorted, so if `NextBus` is empty the next later bus moves up. With only
+  one bus known it's `4M`.
+- **Rounding:** `ARR` at 60 s or less (MyTransport's own "Arr" wording),
+  otherwise whole minutes **rounded up**: 61 s → `2`, 4 min 10 s → `5`.
+  The display then never understates the wait; it only ages between polls.
+  (Seconds are rounded half up first, the same in Python and JavaScript.)
+- **Rows never reorder**: services stay in `SERVICES` order. The soonest
+  one is shown in green instead.
+- **`--`**: that service has no prediction right now.
+
+Each state has its own color (the TC001 shows one color for its whole
+line: the most important state):
+
+| State | Shows | Color |
+|---|---|---|
+| fresh | `102 4/12` | white `#FFFFFF` |
+| soonest service | `136 ARR/9` | green `#00C853` |
+| no prediction for a service | `102 --` | grey `#9E9E9E` |
+| stale: the latest fetch failed, last good times | `102 4/12` | amber `#FFB300` |
+| failed: two or more fetches in a row failed | `102 ?` | red `#FF1744` |
+| no buses at all (twice in a row) | app removed | — |
+| host down | app removed after `LIFETIME_SECONDS` (AWTRIX NG) | — |
+
+`bus_feeder.py --preview` fetches once and draws both layouts in the
+terminal with an approximation of the clocks' 3×5 font, in color on a
+terminal, and says when a line is too wide and would scroll. With the
+16 px icon, a TC002 line has 34 px: `102 4/12` (31 px) fits, `102 ARR/12`
+scrolls.
 
 **When *both* services have no data (e.g. overnight when neither 102 nor
 136 is running), the app is removed from both clocks entirely** rather
@@ -190,9 +271,9 @@ arrival times, generated from a reference photo (`icon.jpeg`) via
 `generate_transport_icon.py`:
 
 - **TC001 (AWTRIX NG)**: uploaded once to the device's `/ICONS` folder and
-  referenced by ID (`icon: "sgpt_wave"`) in every push — AWTRIX has a
-  real icon-by-ID system, so `ensure_awtrix_icon()` only uploads it if
-  it's missing.
+  referenced by ID in every push. The ID is `sgpt_` plus the first 8 hex
+  digits of the GIF's SHA-256, so `ensure_awtrix_icon()` uploads it only if
+  that exact picture is missing.
 - **TC002**: the 16×16 icon travels inline in *every* push, so nothing
   has to be uploaded to that clock: as a `data:image/gif;base64,…` URL in
   the layout's icon box on AWTRIX NG, or in `image[]` on the stock
@@ -202,11 +283,9 @@ arrival times, generated from a reference photo (`icon.jpeg`) via
 [Wikimedia Commons licensing](https://commons.wikimedia.org/wiki/File:Singapore_Public_Transport_logo.jpg)),
 used here only for a personal display. `icon.jpeg`,
 `icons/transport_icon_8.gif`, and `icons/transport_icon_16.gif` are all
-gitignored. If you clone this repo fresh, `bus_feeder.py` will fail on
-the missing icon file until you drop in your own `icon.jpeg` and run
-`python3 generate_transport_icon.py` — or edit `bus_feeder.py` to skip
-the icon entirely and ship text-only, which is what the public n8n
-templates do (no icon reference at all,
+gitignored. On a fresh clone `bus_feeder.py` pushes text only until you
+drop in your own `icon.jpeg` and run `python3 generate_transport_icon.py`.
+The public n8n templates are text-only too (no icon reference at all,
 since there's no safe default to ship).
 
 **Two different generation strategies, one per resolution** — the actual
@@ -231,11 +310,12 @@ algorithmic downscale doesn't work well at both sizes:
 these**: replacing the icon *file* on the AWTRIX clock under the same
 filename did not refresh what was actually shown on the panel — the
 firmware appears to cache the decoded bitmap in memory keyed by the icon
-name, independent of on-disk content. The fix each time was bumping the
+name, independent of on-disk content. The fix each time was a new
 icon id (`transport_icon` → `sgpt_mark` → `sgpt_wave`) rather than
-re-uploading under the same name. If you regenerate this icon again,
-bump `AWTRIX_ICON_NAME` (and the matching reference in
-`n8n_bus_workflow.local.json`) again too.
+re-uploading under the same name. The id is now derived from the file's
+content, so a regenerated icon gets a new id by itself. Old icon files stay
+in the clock's `/ICONS` folder; delete them there if space matters. The
+icon id in your own `n8n_bus_workflow.local.json` is still set by hand.
 
 ## Network
 
@@ -255,5 +335,16 @@ venv/bin/pytest -q
 venv/bin/pip-audit -r requirements.txt
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same checks and also fails if a
-committed n8n template is invalid JSON or still has an `LTA_ACCOUNT_KEY` field.
+CI (`.github/workflows/ci.yml`) runs the same checks, checks the n8n templates
+are valid JSON, and scans the whole git history with
+[Gitleaks](https://github.com/gitleaks/gitleaks) (default rules plus an LTA
+AccountKey rule in `.gitleaks.toml`). Actions are pinned to commit SHAs;
+Dependabot keeps them and the pip pins current.
+
+Open work is tracked as
+[GitHub issues](https://github.com/aashishvanand/ulanzi-sg-bus/issues)
+rather than in a `TODO.md`: one issue per item, each closable on its own.
+For work done in this repo, branch per issue (e.g.
+`privacy/genericize-default-stop` for #3) and put a closing keyword such
+as `Closes #3` in the PR description, so merging the PR closes the
+issue (a plain `#3` reference links it but does not close it).
