@@ -19,6 +19,12 @@ def config():
     yield
 
 
+@pytest.fixture
+def no_threads(monkeypatch):
+    """Background jobs run inline, so tests see their effect at once."""
+    monkeypatch.setattr(bf, "in_background", lambda key, fn, *args: fn(*args))
+
+
 # ---- config ---------------------------------------------------------------
 
 def test_services_are_stripped():
@@ -143,6 +149,13 @@ def test_timetable_only_next_bus_is_reported():
     arrivelah = {"services": [{"no": "62", "next": {"duration_ms": 9e4, "monitored": 0}},
                               {"no": "102", "next": {"duration_ms": 9e4, "monitored": 1}}]}
     assert bf.parse_arrivelah(arrivelah)[1] == {"62"}
+
+
+def test_a_repeated_service_takes_times_and_marker_from_its_last_row():
+    rows = [{"ServiceNo": "136", "NextBus": {"EstimatedArrival": at(240), "Monitored": "0"}},
+            {"ServiceNo": "136", "NextBus": {"EstimatedArrival": at(540), "Monitored": "1"}}]
+    assert bf.parse_lta({"Services": rows}, NOW) == ({"136": [540]}, set())
+    assert bf.parse_lta({"Services": rows[::-1]}, NOW) == ({"136": [240]}, {"136"})
 
 
 # ---- rendering ------------------------------------------------------------
@@ -530,7 +543,7 @@ class IconClock:
 
 
 @pytest.fixture
-def tc001(monkeypatch, tmp_path):
+def tc001(monkeypatch, tmp_path, no_threads):
     clock = IconClock()
     gif = tmp_path / "i.gif"
     gif.write_bytes(b"GIF89a")
@@ -585,6 +598,35 @@ def test_an_odd_files_answer_means_text_only_not_a_crash(tc001, monkeypatch, fil
     bf.ensure_awtrix_icon()  # runs at startup, outside the poll loop's catch-all
     assert bf.push_all(FRAME) == 1
     assert "icon" not in tc001.pushes[-1]
+
+
+def test_a_gif_replaced_while_running_is_not_uploaded_under_the_old_name(tc001, monkeypatch):
+    bf.ensure_awtrix_icon()
+    with open(bf.AWTRIX_ICON_PATH, "wb") as f:
+        f.write(b"GIF89a-new")
+    tc001.icons.clear()
+    sent = []
+    monkeypatch.setattr(bf.requests, "post", lambda url, files, **kw: sent.append(files["file"]) or tc001._answer())
+    bf.ensure_awtrix_icon()
+    assert sent[0][:2] == (f"{bf.awtrix_icon_name()}.gif", b"GIF89a")
+
+
+def test_background_jobs_do_not_block_or_pile_up():
+    release, ran = threading.Event(), []
+
+    def job():
+        ran.append(1)
+        release.wait(5)
+
+    before = set(threading.enumerate())
+    bf.in_background("t", job)  # returns while the job is stuck
+    bf.in_background("t", job)  # skipped
+    workers = set(threading.enumerate()) - before
+    assert len(workers) == 1
+    release.set()
+    for w in workers:
+        w.join(5)
+    assert ran == [1] and "t" not in bf._background_jobs
 
 
 # ---- Retry-After -------------------------------------------------------------
@@ -642,6 +684,7 @@ def _poll_cycles(monkeypatch, n):
         res.status_code = 200
         return res
 
+    monkeypatch.setattr(bf, "in_background", lambda key, fn, *args: fn(*args))
     monkeypatch.setattr(bf.time, "sleep", sleep)
     monkeypatch.setattr(bf.requests, "get", get)
     with pytest.raises(Stop):
@@ -667,6 +710,22 @@ def test_healthcheck_keeps_pinging_in_quiet_hours(monkeypatch, clocks):
     monkeypatch.setattr(bf, "in_quiet_hours", lambda window, now: True)
     monkeypatch.setattr(bf, "fetch_etas", None)  # any fetch would blow up
     assert len(_poll_cycles(monkeypatch, 2)) == 2
+
+
+def test_once_pings_after_a_good_run_only(monkeypatch, clocks):
+    bf.configure({**BASE_ENV, "HEALTHCHECK_URL": PING_URL})
+    monkeypatch.setattr(bf, "configure", lambda: None)
+    monkeypatch.setattr(bf, "ensure_awtrix_icon", lambda: None)
+    pings = []
+    monkeypatch.setattr(bf, "ping_healthcheck", lambda: pings.append(1))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [180]}, set()), "lta"))
+    bf.main(["--dry-run"])
+    assert pings == []
+    bf.main(["--once"])
+    assert pings == [1]
+    monkeypatch.setattr(bf, "fetch_etas", _fail)
+    bf.main(["--once"])
+    assert pings == [1]
 
 
 def test_healthcheck_url_is_validated_and_never_printed(monkeypatch, capsys):

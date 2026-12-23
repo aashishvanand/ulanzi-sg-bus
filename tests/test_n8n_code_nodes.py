@@ -93,6 +93,13 @@ def test_normalize_lta_reports_timetable_only_like_python(wf, first, second, mar
     assert set(js) == bf.parse_lta(data)[1] == ({"102"} if marked else set())
 
 
+@needs_node
+def test_normalize_lta_repeated_service_drops_the_old_marker(wf):
+    data = {"Services": [{"ServiceNo": "136", "NextBus": {"EstimatedArrival": soon(s), "Monitored": m}}
+                         for s, m in ((240, "0"), (530, "1"))]}
+    assert run(code(wf, "Normalize LTA"), data)["result"][0]["json"]["timetable"] == []
+
+
 ARRIVELAH_CASES = [
     {"services": [{"no": "102", "next": {"duration_ms": "Infinity"}}]},
     {"services": [{"no": "102", "next": {"duration_ms": "90000"}}]},
@@ -103,6 +110,8 @@ ARRIVELAH_CASES = [
                   {"no": "136", "next": {"duration_ms": 60_400}, "subsequent": {"duration_ms": 1}}]},
     {"services": [{"no": "102", "next": {"duration_ms": 90_000, "monitored": 0}},
                   {"no": "136", "next": {"duration_ms": 90_000, "monitored": 1}, "next2": {"duration_ms": 1, "monitored": 0}}]},
+    {"services": [{"no": "136", "next": {"duration_ms": 90_000, "monitored": 0}},  # repeated: the last row wins
+                  {"no": "136", "next": {"duration_ms": 540_000, "monitored": 1}}]},
 ]
 
 

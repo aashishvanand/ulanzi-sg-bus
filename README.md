@@ -105,7 +105,8 @@ one is wrong. A TC002 (either kind) shows two lines, so more than two
   a plain GET after each cycle that got an answer from LTA or arrivelah, and
   in quiet hours, so the monitor can alert when the pings stop. It says
   nothing about the clocks themselves. The ping carries no LTA key and no stop
-  code. Off by default.
+  code. Off by default. Anyone with the URL can fake a ping, and in n8n it is
+  stored in the workflow, so blank it before sharing an export.
 - If the feeder or n8n host itself dies, AWTRIX NG removes the app by itself
   `LIFETIME_SECONDS` after the last push (`lifetimeMs`, default 5 polls =
   2.5 min), so old times never sit on the clock. The stock TC002 firmware
@@ -161,6 +162,7 @@ Two ways to run this on a schedule:
 
    ```bash
    # macOS (launchd): deploy/com.example.sgbus.plist
+   mkdir -p ~/Library/LaunchAgents
    cp deploy/com.example.sgbus.plist ~/Library/LaunchAgents/
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.sgbus.plist
 

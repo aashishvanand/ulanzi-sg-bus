@@ -27,6 +27,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -109,6 +110,25 @@ def log(msg):
 
 def warn(msg):
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} [warn] {msg}", file=sys.stderr, flush=True)
+
+
+_background_jobs = set()
+
+
+def in_background(key, fn, *args):
+    """Run fn(*args) on its own thread, so a slow clock or monitor can't hold up
+    the next poll. Skipped while the previous job with the same key still runs."""
+    if key in _background_jobs:
+        return
+    _background_jobs.add(key)
+
+    def run():
+        try:
+            fn(*args)
+        finally:
+            _background_jobs.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
@@ -251,7 +271,7 @@ def _app_path():
 # --------------------------------------------------------------------------
 
 _tc002_icon_cache = {}
-_awtrix_icon = {}       # {"name": str | None}, from the GIF's content
+_awtrix_icon = {}       # {"name": str | None, "data": the GIF's bytes}, read once
 _awtrix_icon_ok = set()  # TC001 clocks that have the current icon
 _awtrix_icon_due = {}    # TC001 clock -> time.monotonic() from which to check it again
 
@@ -261,7 +281,8 @@ def awtrix_icon_name():
     if "name" not in _awtrix_icon:
         try:
             with open(AWTRIX_ICON_PATH, "rb") as f:
-                _awtrix_icon["name"] = "sgpt_" + hashlib.sha256(f.read()).hexdigest()[:8]
+                _awtrix_icon["data"] = f.read()
+            _awtrix_icon["name"] = "sgpt_" + hashlib.sha256(_awtrix_icon["data"]).hexdigest()[:8]
         except OSError as e:
             warn(f"AWTRIX icon unavailable, pushing text only: {e}")
             _awtrix_icon["name"] = None
@@ -297,13 +318,13 @@ def ensure_awtrix_icon_on(ip):
         r.raise_for_status()
         names = {f.get("name") for f in r.json().get("files", []) if isinstance(f, dict)}
         if f"{name}.gif" not in names:
-            with open(AWTRIX_ICON_PATH, "rb") as f:
-                up = requests.post(
-                    f"http://{ip}/api/v1/files",
-                    params={"dir": "/ICONS"},
-                    files={"file": (f"{name}.gif", f, "image/gif")},
-                    timeout=10,
-                )
+            # the bytes the name was made from, even if the file has changed since
+            up = requests.post(
+                f"http://{ip}/api/v1/files",
+                params={"dir": "/ICONS"},
+                files={"file": (f"{name}.gif", _awtrix_icon["data"], "image/gif")},
+                timeout=10,
+            )
             up.raise_for_status()
             log(f"uploaded {name}.gif to AWTRIX clock ({ip})")
         _awtrix_icon_ok.add(ip)
@@ -409,6 +430,7 @@ def parse_lta(data, now=None):
         buses = [b for b in (svc.get(k) for k in ("NextBus", "NextBus2", "NextBus3")) if isinstance(b, dict)]
         etas_by_no[no], estimated = _arrivals(
             [(seconds_until_iso(b.get("EstimatedArrival"), now), b.get("Monitored")) for b in buses])
+        timetable.discard(no)  # a repeated service: the last row wins, as for its times
         if estimated:
             timetable.add(no)
     return etas_by_no, timetable
@@ -427,6 +449,7 @@ def parse_arrivelah(data):
         buses = [b for b in (svc.get(k) for k in ("next", "next2", "next3")) if isinstance(b, dict)]
         etas_by_no[no], estimated = _arrivals(
             [(seconds_from_ms(b.get("duration_ms")), b.get("monitored")) for b in buses])
+        timetable.discard(no)  # a repeated service: the last row wins, as for its times
         if estimated:
             timetable.add(no)
     return etas_by_no, timetable
@@ -559,7 +582,7 @@ def push_awtrix(ip, frame):
         _awtrix_icon_due[ip] = 0  # it may come back reset: check the icon once a push works again
         raise
     if time.monotonic() >= _awtrix_icon_due.get(ip, math.inf):
-        ensure_awtrix_icon_on(ip)  # the next push names the icon if this worked
+        in_background(f"icon {ip}", ensure_awtrix_icon_on, ip)  # later pushes name the icon if this works
 
 
 def clear_awtrix(ip):
@@ -853,7 +876,7 @@ def poll_forever():
                 reset_state()
                 log("quiet hours - clocks cleared, pausing fetches")
                 quiet = True
-            ping_healthcheck()  # paused on purpose, not down
+            in_background("healthcheck", ping_healthcheck)  # paused on purpose, not down
         else:
             if quiet:
                 log("quiet hours over - resuming")
@@ -861,7 +884,7 @@ def poll_forever():
             try:
                 run_once()
                 if not STATE["failures"]:
-                    ping_healthcheck()
+                    in_background("healthcheck", ping_healthcheck)
             except Exception as e:  # noqa: BLE001 - keep the daemon alive no matter what
                 warn(f"unexpected error in poll cycle: {e!r}")
 
@@ -920,6 +943,8 @@ def main(argv=None):
     ensure_awtrix_icon()
     if args.once:
         run_once(clear_after=1)
+        if not STATE["failures"]:
+            ping_healthcheck()
         return
     # launchd / pm2 stop us with SIGTERM: treat it like Ctrl-C so the
     # clocks get cleared instead of being left showing stale times.
