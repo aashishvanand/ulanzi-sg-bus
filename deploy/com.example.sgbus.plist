@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd LaunchAgent for bus_feeder.py. Replace /path/to/ulanzi-sg-bus (three
+     places), then install as described in README.md, "Keeping it running". -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sgbus</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/path/to/ulanzi-sg-bus/venv/bin/python3</string>
+        <string>/path/to/ulanzi-sg-bus/bus_feeder.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/path/to/ulanzi-sg-bus</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- QUIET_HOURS uses local time -->
+        <key>TZ</key>
+        <string>Asia/Singapore</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- at most one restart per 30 s, e.g. while .env has an error -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <!-- the feeder logs to stdout and stderr -->
+    <key>StandardOutPath</key>
+    <string>/tmp/sgbus.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/sgbus.log</string>
+</dict>
+</plist>

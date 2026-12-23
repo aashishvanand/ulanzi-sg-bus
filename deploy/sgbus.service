@@ -1,0 +1,18 @@
+# systemd unit for bus_feeder.py. Replace User and /path/to/ulanzi-sg-bus (two
+# lines), then install as described in README.md, "Keeping it running".
+[Unit]
+Description=SG bus arrivals on Ulanzi clocks
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=YOUR_USER
+WorkingDirectory=/path/to/ulanzi-sg-bus
+ExecStart=/path/to/ulanzi-sg-bus/venv/bin/python3 bus_feeder.py
+# QUIET_HOURS uses local time
+Environment=TZ=Asia/Singapore
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

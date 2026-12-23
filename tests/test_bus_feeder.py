@@ -1,5 +1,8 @@
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 import requests
@@ -14,6 +17,12 @@ BASE_ENV = {"CLOCKS": "10.0.0.1=awtrix,10.0.0.2=awtrix_tc002"}
 def config():
     bf.configure(dict(BASE_ENV))
     yield
+
+
+@pytest.fixture
+def no_threads(monkeypatch):
+    """Background jobs run inline, so tests see their effect at once."""
+    monkeypatch.setattr(bf, "in_background", lambda key, fn, *args: fn(*args))
 
 
 # ---- config ---------------------------------------------------------------
@@ -92,7 +101,7 @@ def test_parse_lta_skips_bad_rows():
             "junk",
         ]
     }
-    assert bf.parse_lta(data, NOW) == {"102": [430], "136": []}
+    assert bf.parse_lta(data, NOW) == ({"102": [430], "136": []}, set())
 
 
 def test_parse_lta_reads_later_buses_and_promotes_them():
@@ -102,7 +111,7 @@ def test_parse_lta_reads_later_buses_and_promotes_them():
         # NextBus empty: the first later bus is the next one
         {"ServiceNo": "136", "NextBus": {"EstimatedArrival": ""}, "NextBus2": {"EstimatedArrival": at(500)}},
     ]}
-    assert bf.parse_lta(data, NOW) == {"102": [240, 700, 1300], "136": [500]}
+    assert bf.parse_lta(data, NOW) == ({"102": [240, 700, 1300], "136": [500]}, set())
 
 
 @pytest.mark.parametrize("data", [{}, {"Services": None}, {"Services": "x"}, [], None])
@@ -112,7 +121,7 @@ def test_parse_lta_rejects_malformed(data):
 
 
 def test_parse_lta_empty_list_is_valid():
-    assert bf.parse_lta({"Services": []}) == {}
+    assert bf.parse_lta({"Services": []}) == ({}, set())
 
 
 def test_parse_arrivelah():
@@ -121,9 +130,32 @@ def test_parse_arrivelah():
         {"no": "136", "next": None, "next2": {"duration_ms": 90000}},
         {"x": 1},
     ]}
-    assert bf.parse_arrivelah(data) == {"102": [125, 605], "136": [90]}
+    assert bf.parse_arrivelah(data) == ({"102": [125, 605], "136": [90]}, set())
     with pytest.raises(bf.FetchError):
         bf.parse_arrivelah({"error": "boom"})
+
+
+def test_timetable_only_next_bus_is_reported():
+    data = {"Services": [
+        {"ServiceNo": "62", "NextBus": {"EstimatedArrival": at(240), "Monitored": "0"}},  # LTA sends strings
+        {"ServiceNo": "63", "NextBus": {"EstimatedArrival": at(240), "Monitored": 0}},
+        {"ServiceNo": "102", "NextBus": {"EstimatedArrival": at(240), "Monitored": "1"},
+         "NextBus2": {"EstimatedArrival": at(700), "Monitored": "0"}},  # only a later bus: not marked
+        {"ServiceNo": "103", "NextBus": {"EstimatedArrival": "", "Monitored": "0"},
+         "NextBus2": {"EstimatedArrival": at(700), "Monitored": "1"}},  # an empty slot doesn't count
+        {"ServiceNo": "136", "NextBus": {"EstimatedArrival": at(240)}},  # no flag
+    ]}
+    assert bf.parse_lta(data, NOW)[1] == {"62", "63"}
+    arrivelah = {"services": [{"no": "62", "next": {"duration_ms": 9e4, "monitored": 0}},
+                              {"no": "102", "next": {"duration_ms": 9e4, "monitored": 1}}]}
+    assert bf.parse_arrivelah(arrivelah)[1] == {"62"}
+
+
+def test_a_repeated_service_takes_times_and_marker_from_its_last_row():
+    rows = [{"ServiceNo": "136", "NextBus": {"EstimatedArrival": at(240), "Monitored": "0"}},
+            {"ServiceNo": "136", "NextBus": {"EstimatedArrival": at(540), "Monitored": "1"}}]
+    assert bf.parse_lta({"Services": rows}, NOW) == ({"136": [540]}, set())
+    assert bf.parse_lta({"Services": rows[::-1]}, NOW) == ({"136": [240]}, {"136"})
 
 
 # ---- rendering ------------------------------------------------------------
@@ -142,6 +174,16 @@ def test_service_label():
     assert bf.service_label("102", [30]) == "102 ARR"
     assert bf.service_label("102", []) == "102 --"
     assert bf.service_label("102", None) == "102 --"
+
+
+def test_timetable_marker_keeps_the_line_width():
+    assert bf.service_label("102", [240, 700], True) == "102~4/12"
+    assert bf.service_label("102", [240], True) == "102~4M"
+    assert bf.service_label("102", [30], True) == "102~ARR"
+    assert bf.service_label("102", [], True) == "102 --"
+    assert bf.build_frame({"102": [240, 700], "136": [500]}, {"102"})["lines"] == ["102~4/12", "136 9M"]
+    assert len(bf.text_pixels("102~4/12")[0]) == 31  # fits the TC002's 34-px box
+    assert "~" in bf._FONT
 
 
 def test_frame_keeps_row_order_and_marks_the_soonest():
@@ -228,8 +270,8 @@ def _bad_lta(*a):
 def test_malformed_lta_falls_back_to_arrivelah(monkeypatch):
     bf.CONFIG["LTA_ACCOUNT_KEY"] = "k"
     monkeypatch.setattr(bf, "fetch_lta_etas", _bad_lta)
-    monkeypatch.setattr(bf, "fetch_arrivelah_etas", lambda code: {"102": [180]})
-    assert bf.fetch_etas("64409") == ({"102": [180]}, "arrivelah")
+    monkeypatch.setattr(bf, "fetch_arrivelah_etas", lambda code: ({"102": [180]}, set()))
+    assert bf.fetch_etas("64409") == (({"102": [180]}, set()), "arrivelah")
 
 
 def test_arrivelah_fallback_can_be_turned_off(monkeypatch):
@@ -318,7 +360,7 @@ def test_first_failure_with_nothing_shown_yet_pushes_nothing(monkeypatch, clocks
 
 
 def test_failed_fetches_show_stale_then_failed_state_then_recover(monkeypatch, clocks):
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [240, 700], "136": [30]}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [240, 700], "136": [30]}, set()), "lta"))
     good = bf.run_once()
     assert good["lines"] == ["102 4/12", "136 ARR"]
     monkeypatch.setattr(bf, "fetch_etas", _fail)
@@ -326,27 +368,27 @@ def test_failed_fetches_show_stale_then_failed_state_then_recover(monkeypatch, c
     assert stale["lines"] == good["lines"] and stale["color"] == bf.COLOR_STALE
     failed = bf.run_once()                   # 2nd: explicit failure state
     assert failed["lines"] == ["102 ?", "136 ?"] and failed["color"] == bf.COLOR_FAILED
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [240], "136": [500]}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [240], "136": [500]}, set()), "lta"))
     assert bf.run_once()["lines"] == ["102 4M", "136 9M"]
     assert bf.STATE["failures"] == 0
     assert clocks["clear"] == 0
 
 
 def test_one_empty_answer_keeps_the_display_two_clear_it(monkeypatch, clocks):
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [], "136": []}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [], "136": []}, set()), "lta"))
     assert bf.run_once() is None
     assert clocks["clear"] == 0
     assert bf.run_once() is None
     assert clocks["clear"] == 1
     assert bf.STATE["last"] is None  # a later failure must not bring back old times
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [420]}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [420]}, set()), "lta"))
     assert bf.run_once()["lines"] == ["102 7M", "136 --"]
     assert bf.STATE["empties"] == 0
 
 
 def test_a_failed_fetch_restarts_the_empty_count(monkeypatch, clocks):
     def empty(code):
-        return {"102": []}, "lta"
+        return ({"102": []}, set()), "lta"
 
     for fetch in (empty, _fail, empty):
         monkeypatch.setattr(bf, "fetch_etas", fetch)
@@ -359,13 +401,13 @@ def test_a_failed_fetch_restarts_the_empty_count(monkeypatch, clocks):
 def test_once_clears_on_the_first_empty_answer(monkeypatch, clocks):
     monkeypatch.setattr(bf, "configure", lambda: None)
     monkeypatch.setattr(bf, "ensure_awtrix_icon", lambda: None)
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": []}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": []}, set()), "lta"))
     bf.main(["--once"])
     assert clocks["clear"] == 1
 
 
 def test_dry_run_touches_no_clock(monkeypatch, clocks):
-    monkeypatch.setattr(bf, "fetch_etas", lambda code: ({"102": [180]}, "lta"))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [180]}, set()), "lta"))
     assert bf.run_once(dry_run=True)["lines"] == ["102 3M", "136 --"]
     assert clocks["push"] == [] and clocks["clear"] == 0
 
@@ -466,3 +508,239 @@ def test_lta_request_never_follows_a_redirect_with_the_key(monkeypatch):
     with pytest.raises(bf.FetchError, match="redirect"):
         bf.fetch_lta_etas("64409", "secret-key")
     assert calls[0]["allow_redirects"] is False
+
+
+# ---- icon re-check after startup --------------------------------------------
+
+class IconClock:
+    """A fake TC001: its /ICONS files, whether it's reachable, and the pushes it got."""
+
+    def __init__(self):
+        self.up, self.files_ok, self.icons, self.pushes, self.now = True, True, set(), [], 1000.0
+
+    def _answer(self, body=None):
+        if not self.up:
+            raise requests.ConnectTimeout("off")
+        res = requests.Response()
+        res.status_code = 200
+        res.json = lambda: body
+        return res
+
+    def get(self, url, **kw):
+        if not self.files_ok:
+            raise requests.ConnectionError("files API down")
+        return self._answer({"files": [{"name": n} for n in self.icons]})
+
+    def post(self, url, files, **kw):
+        res = self._answer()
+        self.icons.add(files["file"][0])
+        return res
+
+    def put(self, url, json, **kw):
+        res = self._answer()
+        self.pushes.append(json)
+        return res
+
+
+@pytest.fixture
+def tc001(monkeypatch, tmp_path, no_threads):
+    clock = IconClock()
+    gif = tmp_path / "i.gif"
+    gif.write_bytes(b"GIF89a")
+    monkeypatch.setattr(bf, "AWTRIX_ICON_PATH", str(gif))
+    monkeypatch.setattr(bf, "_awtrix_icon", {})
+    monkeypatch.setattr(bf, "_awtrix_icon_ok", set())
+    monkeypatch.setattr(bf, "_awtrix_icon_due", {})
+    monkeypatch.setattr(bf.time, "monotonic", lambda: clock.now)
+    for verb in ("get", "post", "put"):
+        monkeypatch.setattr(bf.requests, verb, getattr(clock, verb))
+    bf.configure({"CLOCKS": "10.0.0.1=awtrix"})
+    return clock
+
+
+def test_a_clock_offline_at_startup_gets_the_icon_when_it_comes_back(tc001):
+    tc001.up = False
+    bf.ensure_awtrix_icon()
+    assert bf.push_all(FRAME) == 0
+    tc001.up = True
+    assert bf.push_all(FRAME) == 1  # text only, then the icon is uploaded
+    assert bf.push_all(FRAME) == 1
+    assert ["icon" in p for p in tc001.pushes] == [False, True]
+
+
+def test_a_reset_clock_gets_the_icon_again_within_the_hour(tc001):
+    bf.ensure_awtrix_icon()
+    tc001.icons.clear()
+    bf.push_all(FRAME)
+    assert not tc001.icons  # not checked on every push
+    tc001.now += bf.ICON_RECHECK_SECONDS
+    bf.push_all(FRAME)
+    assert tc001.icons
+
+
+def test_a_failed_icon_check_drops_the_icon_and_is_retried(tc001):
+    bf.ensure_awtrix_icon()
+    tc001.files_ok = False
+    tc001.now += bf.ICON_RECHECK_SECONDS
+    assert bf.push_all(FRAME) == 1
+    bf.push_all(FRAME)
+    assert "icon" not in tc001.pushes[-1]
+    tc001.files_ok = True
+    tc001.now += bf.ICON_RETRY_SECONDS
+    bf.push_all(FRAME)
+    bf.push_all(FRAME)
+    assert "icon" in tc001.pushes[-1]
+
+
+@pytest.mark.parametrize("files", [None, 5, [{"name": ["x"]}]])
+def test_an_odd_files_answer_means_text_only_not_a_crash(tc001, monkeypatch, files):
+    monkeypatch.setattr(bf.requests, "get", lambda url, **kw: tc001._answer({"files": files}))
+    bf.ensure_awtrix_icon()  # runs at startup, outside the poll loop's catch-all
+    assert bf.push_all(FRAME) == 1
+    assert "icon" not in tc001.pushes[-1]
+
+
+def test_a_gif_replaced_while_running_is_not_uploaded_under_the_old_name(tc001, monkeypatch):
+    bf.ensure_awtrix_icon()
+    with open(bf.AWTRIX_ICON_PATH, "wb") as f:
+        f.write(b"GIF89a-new")
+    tc001.icons.clear()
+    sent = []
+    monkeypatch.setattr(bf.requests, "post", lambda url, files, **kw: sent.append(files["file"]) or tc001._answer())
+    bf.ensure_awtrix_icon()
+    assert sent[0][:2] == (f"{bf.awtrix_icon_name()}.gif", b"GIF89a")
+
+
+def test_background_jobs_do_not_block_or_pile_up():
+    release, ran = threading.Event(), []
+
+    def job():
+        ran.append(1)
+        release.wait(5)
+
+    before = set(threading.enumerate())
+    bf.in_background("t", job)  # returns while the job is stuck
+    bf.in_background("t", job)  # skipped
+    workers = set(threading.enumerate()) - before
+    assert len(workers) == 1
+    release.set()
+    for w in workers:
+        w.join(5)
+    assert ran == [1] and "t" not in bf._background_jobs
+
+
+# ---- Retry-After -------------------------------------------------------------
+
+def test_a_long_retry_after_does_not_delay_the_call():
+    hits = []
+
+    class Busy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(1)
+            self.send_response(429)
+            self.send_header("Retry-After", "5")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a): pass
+
+    server = HTTPServer(("127.0.0.1", 0), Busy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    session = bf._make_api_session()
+    session.trust_env = False  # no proxy for localhost
+    session.mount("http://", session.get_adapter("https://"))  # the same retry policy over plain HTTP
+    try:
+        start = time.monotonic()
+        res = session.get(f"http://127.0.0.1:{server.server_port}/", timeout=2)
+        elapsed = time.monotonic() - start
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+    assert res.status_code == 429 and len(hits) == 2  # still retried once
+    assert elapsed < 3
+
+
+# ---- healthcheck ---------------------------------------------------------------
+
+PING_URL = "https://hc.example/secret-id"
+
+
+def _poll_cycles(monkeypatch, n):
+    """Run n cycles of the poll loop; returns the URLs pinged."""
+    pings, sleeps = [], []
+
+    class Stop(Exception):
+        pass
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == n:
+            raise Stop
+
+    def get(url, **kw):
+        pings.append((url, kw))
+        res = requests.Response()
+        res.status_code = 200
+        return res
+
+    monkeypatch.setattr(bf, "in_background", lambda key, fn, *args: fn(*args))
+    monkeypatch.setattr(bf.time, "sleep", sleep)
+    monkeypatch.setattr(bf.requests, "get", get)
+    with pytest.raises(Stop):
+        bf.poll_forever()
+    return pings
+
+
+def test_healthcheck_pinged_only_after_good_cycles(monkeypatch, clocks):
+    bf.configure({**BASE_ENV, "AccountKey": "secret-key", "HEALTHCHECK_URL": PING_URL})
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [180]}, set()), "lta"))
+    assert _poll_cycles(monkeypatch, 2) == [(PING_URL, {"timeout": bf.HEALTHCHECK_TIMEOUT})] * 2  # no key, no stop
+    monkeypatch.setattr(bf, "fetch_etas", _fail)
+    assert _poll_cycles(monkeypatch, 2) == []
+
+
+def test_healthcheck_is_off_by_default(monkeypatch, clocks):
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [180]}, set()), "lta"))
+    assert _poll_cycles(monkeypatch, 1) == []
+
+
+def test_healthcheck_keeps_pinging_in_quiet_hours(monkeypatch, clocks):
+    bf.configure({**BASE_ENV, "HEALTHCHECK_URL": PING_URL, "QUIET_HOURS": "01:00-05:00"})
+    monkeypatch.setattr(bf, "in_quiet_hours", lambda window, now: True)
+    monkeypatch.setattr(bf, "fetch_etas", None)  # any fetch would blow up
+    assert len(_poll_cycles(monkeypatch, 2)) == 2
+
+
+def test_once_pings_after_a_good_run_only(monkeypatch, clocks):
+    bf.configure({**BASE_ENV, "HEALTHCHECK_URL": PING_URL})
+    monkeypatch.setattr(bf, "configure", lambda: None)
+    monkeypatch.setattr(bf, "ensure_awtrix_icon", lambda: None)
+    pings = []
+    monkeypatch.setattr(bf, "ping_healthcheck", lambda: pings.append(1))
+    monkeypatch.setattr(bf, "fetch_etas", lambda code: (({"102": [180]}, set()), "lta"))
+    bf.main(["--dry-run"])
+    assert pings == []
+    bf.main(["--once"])
+    assert pings == [1]
+    monkeypatch.setattr(bf, "fetch_etas", _fail)
+    bf.main(["--once"])
+    assert pings == [1]
+
+
+def test_healthcheck_url_is_validated_and_never_printed(monkeypatch, capsys):
+    for bad in ("hc.example/secret-id", "ftp://hc.example/secret-id", "https://", "http://[secret-id"):
+        with pytest.raises(SystemExit) as e:
+            bf.load_config({**BASE_ENV, "HEALTHCHECK_URL": bad})
+        assert "secret-id" not in str(e.value)
+    bf.configure({**BASE_ENV, "HEALTHCHECK_URL": PING_URL})
+    assert "HEALTHCHECK_URL = set" in bf.describe_config()
+    assert "secret-id" not in bf.describe_config()
+
+    def down(url, **kw):
+        raise requests.ConnectionError(f"can't reach {url}")
+
+    monkeypatch.setattr(bf.requests, "get", down)
+    bf.ping_healthcheck()  # must not raise
+    err = capsys.readouterr().err
+    assert "healthcheck ping failed" in err and "secret-id" not in err

@@ -27,11 +27,12 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from datetime import time as dtime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from dotenv import load_dotenv
@@ -44,6 +45,9 @@ LTA_BUS_ARRIVAL_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusAr
 ARRIVELAH_URL = "https://arrivelah2.busrouter.sg/"
 API_TIMEOUT = 8  # seconds, LTA / arrivelah
 CLOCK_TIMEOUT = 3  # seconds, clocks are on the LAN
+HEALTHCHECK_TIMEOUT = 5  # seconds
+ICON_RECHECK_SECONDS = 3600  # a reset clock loses its /ICONS folder
+ICON_RETRY_SECONDS = 300  # after a failed icon check
 
 ICONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 # Generated from icon.jpeg (the Singapore Public Transport symbol) via
@@ -108,6 +112,25 @@ def warn(msg):
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} [warn] {msg}", file=sys.stderr, flush=True)
 
 
+_background_jobs = set()
+
+
+def in_background(key, fn, *args):
+    """Run fn(*args) on its own thread, so a slow clock or monitor can't hold up
+    the next poll. Skipped while the previous job with the same key still runs."""
+    if key in _background_jobs:
+        return
+    _background_jobs.add(key)
+
+    def run():
+        try:
+            fn(*args)
+        finally:
+            _background_jobs.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 # --------------------------------------------------------------------------
 # configuration
 # --------------------------------------------------------------------------
@@ -124,6 +147,21 @@ def parse_clocks(spec):
             raise SystemExit(f"CLOCKS: {ip!r} is not a host/IP (optionally :port)")
         clocks[ip] = kind
     return clocks
+
+
+def parse_healthcheck_url(spec):
+    """An http(s) URL, or None when unset. The URL is not echoed: it usually holds a secret ID."""
+    spec = spec.strip()
+    if not spec:
+        return None
+    try:
+        parts = urlsplit(spec)
+        ok = parts.scheme in ("http", "https") and parts.hostname
+    except ValueError:
+        ok = False
+    if not ok:
+        raise SystemExit("HEALTHCHECK_URL: expected an http(s):// URL")
+    return spec
 
 
 def parse_quiet_hours(spec):
@@ -186,6 +224,7 @@ def load_config(env):
         "LIFETIME_SECONDS": _int_env(env, "LIFETIME_SECONDS", max(5 * poll, min_lifetime)),
         "QUIET_HOURS": parse_quiet_hours(env.get("QUIET_HOURS", "")),
         "ARRIVELAH_FALLBACK": _bool_env(env, "ARRIVELAH_FALLBACK", True),
+        "HEALTHCHECK_URL": parse_healthcheck_url(env.get("HEALTHCHECK_URL", "")),
         "LTA_ACCOUNT_KEY": (env.get("AccountKey") or "").strip() or None,
     }
     if cfg["LIFETIME_SECONDS"] < min_lifetime:
@@ -232,8 +271,9 @@ def _app_path():
 # --------------------------------------------------------------------------
 
 _tc002_icon_cache = {}
-_awtrix_icon = {}       # {"name": str | None}, from the GIF's content
+_awtrix_icon = {}       # {"name": str | None, "data": the GIF's bytes}, read once
 _awtrix_icon_ok = set()  # TC001 clocks that have the current icon
+_awtrix_icon_due = {}    # TC001 clock -> time.monotonic() from which to check it again
 
 
 def awtrix_icon_name():
@@ -241,7 +281,8 @@ def awtrix_icon_name():
     if "name" not in _awtrix_icon:
         try:
             with open(AWTRIX_ICON_PATH, "rb") as f:
-                _awtrix_icon["name"] = "sgpt_" + hashlib.sha256(f.read()).hexdigest()[:8]
+                _awtrix_icon["data"] = f.read()
+            _awtrix_icon["name"] = "sgpt_" + hashlib.sha256(_awtrix_icon["data"]).hexdigest()[:8]
         except OSError as e:
             warn(f"AWTRIX icon unavailable, pushing text only: {e}")
             _awtrix_icon["name"] = None
@@ -264,32 +305,41 @@ def tc002_icon_b64():
     return _tc002_icon_cache["b64"]
 
 
-def ensure_awtrix_icon():
-    """Upload the transport-symbol icon to every AWTRIX TC001 clock missing it.
+def ensure_awtrix_icon_on(ip):
+    """Upload the transport-symbol icon to one TC001 clock if it's missing there.
 
-    Records which clocks have it: a push to a clock without the icon sends text
-    only, instead of naming an icon the clock can't show."""
+    Records whether the clock has it: a push to a clock without the icon sends
+    text only, instead of naming an icon the clock can't show."""
     name = awtrix_icon_name()
-    for ip in (ip for ip, kind in CLOCKS.items() if kind == "awtrix"):
-        if not name:
-            continue
-        try:
-            r = requests.get(f"http://{ip}/api/v1/files", params={"dir": "/ICONS"}, timeout=CLOCK_TIMEOUT)
-            r.raise_for_status()
-            names = {f.get("name") for f in r.json().get("files", []) if isinstance(f, dict)}
-            if f"{name}.gif" not in names:
-                with open(AWTRIX_ICON_PATH, "rb") as f:
-                    up = requests.post(
-                        f"http://{ip}/api/v1/files",
-                        params={"dir": "/ICONS"},
-                        files={"file": (f"{name}.gif", f, "image/gif")},
-                        timeout=10,
-                    )
-                up.raise_for_status()
-                log(f"uploaded {name}.gif to AWTRIX clock ({ip})")
-            _awtrix_icon_ok.add(ip)
-        except (requests.RequestException, OSError, ValueError, AttributeError) as e:
-            warn(f"could not ensure AWTRIX icon on {ip}, pushing text only: {e}")
+    if not name:
+        return
+    try:
+        r = requests.get(f"http://{ip}/api/v1/files", params={"dir": "/ICONS"}, timeout=CLOCK_TIMEOUT)
+        r.raise_for_status()
+        names = {f.get("name") for f in r.json().get("files", []) if isinstance(f, dict)}
+        if f"{name}.gif" not in names:
+            # the bytes the name was made from, even if the file has changed since
+            up = requests.post(
+                f"http://{ip}/api/v1/files",
+                params={"dir": "/ICONS"},
+                files={"file": (f"{name}.gif", _awtrix_icon["data"], "image/gif")},
+                timeout=10,
+            )
+            up.raise_for_status()
+            log(f"uploaded {name}.gif to AWTRIX clock ({ip})")
+        _awtrix_icon_ok.add(ip)
+        _awtrix_icon_due[ip] = time.monotonic() + ICON_RECHECK_SECONDS
+    except (requests.RequestException, OSError, ValueError, AttributeError, TypeError) as e:
+        _awtrix_icon_ok.discard(ip)
+        _awtrix_icon_due[ip] = time.monotonic() + ICON_RETRY_SECONDS
+        warn(f"could not ensure AWTRIX icon on {ip}, pushing text only: {e}")
+
+
+def ensure_awtrix_icon():
+    """Check the icon on every AWTRIX TC001 clock (push_awtrix re-checks later)."""
+    for ip, kind in CLOCKS.items():
+        if kind == "awtrix":
+            ensure_awtrix_icon_on(ip)
 
 
 # --------------------------------------------------------------------------
@@ -307,6 +357,9 @@ def _make_api_session():
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=frozenset({"GET"}),
         raise_on_status=False,
+        # A Retry-After header may ask for hours, and API_TIMEOUT doesn't bound
+        # that wait: retry on our own backoff instead, the next poll is soon anyway.
+        respect_retry_after_header=False,
     )
     s.mount("https://", HTTPAdapter(max_retries=retry))
     return s
@@ -348,43 +401,58 @@ def seconds_until_iso(iso_str, now=None):
         return None
 
 
-def _sorted_etas(values):
-    """Valid ETAs, soonest first: if NextBus is missing, NextBus2 moves up."""
-    return sorted(v for v in values if v is not None)
+def _is_timetable_only(monitored):
+    """LTA's Monitored flag is 0 when the time comes from the timetable, not a
+    tracked bus. LTA sends it as a string, arrivelah as a number. A missing or
+    unknown value counts as tracked (no marker)."""
+    return str(monitored) == "0"
+
+
+def _arrivals(buses):
+    """[(seconds or None, monitored), ...] -> (etas, first_is_timetable_only).
+
+    Valid ETAs only, soonest first: if NextBus is missing, NextBus2 moves up."""
+    valid = sorted((b for b in buses if b[0] is not None), key=lambda b: b[0])
+    return [eta for eta, _ in valid], bool(valid) and _is_timetable_only(valid[0][1])
 
 
 def parse_lta(data, now=None):
-    """LTA BusArrival v3 JSON -> {service_no: [seconds, ...] soonest first}."""
+    """LTA BusArrival v3 JSON -> ({service_no: [seconds, ...] soonest first},
+    {service_no, ...} whose next bus is timetable-only)."""
     services = data.get("Services") if isinstance(data, dict) else None
     if not isinstance(services, list):
         raise FetchError("LTA response has no Services list")
-    etas_by_no = {}
+    etas_by_no, timetable = {}, set()
     for svc in services:
         if not isinstance(svc, dict) or not svc.get("ServiceNo"):
             continue
-        etas = []
-        for key in ("NextBus", "NextBus2", "NextBus3"):
-            bus = svc.get(key)
-            etas.append(seconds_until_iso(bus.get("EstimatedArrival") if isinstance(bus, dict) else None, now))
-        etas_by_no[str(svc["ServiceNo"])] = _sorted_etas(etas)
-    return etas_by_no
+        no = str(svc["ServiceNo"])
+        buses = [b for b in (svc.get(k) for k in ("NextBus", "NextBus2", "NextBus3")) if isinstance(b, dict)]
+        etas_by_no[no], estimated = _arrivals(
+            [(seconds_until_iso(b.get("EstimatedArrival"), now), b.get("Monitored")) for b in buses])
+        timetable.discard(no)  # a repeated service: the last row wins, as for its times
+        if estimated:
+            timetable.add(no)
+    return etas_by_no, timetable
 
 
 def parse_arrivelah(data):
-    """arrivelah2 JSON -> {service_no: [seconds, ...] soonest first}."""
+    """arrivelah2 JSON -> the same pair as parse_lta."""
     services = data.get("services") if isinstance(data, dict) else None
     if not isinstance(services, list):
         raise FetchError("arrivelah response has no services list")
-    etas_by_no = {}
+    etas_by_no, timetable = {}, set()
     for svc in services:
         if not isinstance(svc, dict) or not svc.get("no"):
             continue
-        etas = []
-        for key in ("next", "next2", "next3"):
-            bus = svc.get(key)
-            etas.append(seconds_from_ms(bus.get("duration_ms") if isinstance(bus, dict) else None))
-        etas_by_no[str(svc["no"])] = _sorted_etas(etas)
-    return etas_by_no
+        no = str(svc["no"])
+        buses = [b for b in (svc.get(k) for k in ("next", "next2", "next3")) if isinstance(b, dict)]
+        etas_by_no[no], estimated = _arrivals(
+            [(seconds_from_ms(b.get("duration_ms")), b.get("monitored")) for b in buses])
+        timetable.discard(no)  # a repeated service: the last row wins, as for its times
+        if estimated:
+            timetable.add(no)
+    return etas_by_no, timetable
 
 
 def fetch_lta_etas(bus_stop_code, account_key):
@@ -410,7 +478,7 @@ def fetch_arrivelah_etas(bus_stop_code):
 
 
 def fetch_etas(bus_stop_code):
-    """-> ({service_no: [seconds, ...]}, source). Raises on failure."""
+    """-> (({service_no: [seconds, ...]}, timetable-only services), source). Raises on failure."""
     if CONFIG["LTA_ACCOUNT_KEY"]:
         try:
             return fetch_lta_etas(bus_stop_code, CONFIG["LTA_ACCOUNT_KEY"]), "lta"
@@ -437,14 +505,18 @@ def eta_text(seconds):
     return str(math.ceil(secs / 60))
 
 
-def service_label(service_no, etas):
-    """'102 4/12' (next two), '102 4M' (only one), '102 ARR', '102 --' (none)."""
+def service_label(service_no, etas, timetable=False):
+    """'102 4/12' (next two), '102 4M' (only one), '102 ARR', '102 --' (none).
+
+    With timetable=True (the next bus isn't tracked live) "~" takes the place
+    of the space, '102~4/12': the line stays as wide, so it still fits a TC002."""
     shown = [eta_text(s) for s in (etas or [])[:ARRIVALS_SHOWN]]
     if not shown:
         return f"{service_no} --"
+    sep = "~" if timetable else " "
     if len(shown) == 1 and shown[0] != "ARR":
-        return f"{service_no} {shown[0]}M"
-    return f"{service_no} {'/'.join(shown)}"
+        return f"{service_no}{sep}{shown[0]}M"
+    return f"{service_no}{sep}{'/'.join(shown)}"
 
 
 def frame_color(colors):
@@ -455,13 +527,13 @@ def frame_color(colors):
     return COLOR_NO_DATA if colors and all(c == COLOR_NO_DATA for c in colors) else COLOR_FRESH
 
 
-def build_frame(etas_by_no):
+def build_frame(etas_by_no, timetable=frozenset()):
     services = CONFIG["SERVICES"]
     firsts = {no: etas_by_no[no][0] for no in services if etas_by_no.get(no)}
     soonest = min(firsts, key=lambda no: firsts[no]) if firsts else None  # ties: first in SERVICES
     lines, colors = [], []
     for no in services:
-        lines.append(service_label(no, etas_by_no.get(no)))
+        lines.append(service_label(no, etas_by_no.get(no), no in timetable))
         if no not in firsts:
             colors.append(COLOR_NO_DATA)
         elif no == soonest and len(services) > 1:
@@ -503,8 +575,14 @@ def awtrix_payload(ip, frame):
 
 def push_awtrix(ip, frame):
     url = f"http://{ip}/api/v1/apps/pushed/{_app_path()}"
-    r = requests.put(url, json=awtrix_payload(ip, frame), timeout=CLOCK_TIMEOUT)
-    r.raise_for_status()
+    try:
+        r = requests.put(url, json=awtrix_payload(ip, frame), timeout=CLOCK_TIMEOUT)
+        r.raise_for_status()
+    except requests.RequestException:
+        _awtrix_icon_due[ip] = 0  # it may come back reset: check the icon once a push works again
+        raise
+    if time.monotonic() >= _awtrix_icon_due.get(ip, math.inf):
+        in_background(f"icon {ip}", ensure_awtrix_icon_on, ip)  # later pushes name the icon if this works
 
 
 def clear_awtrix(ip):
@@ -615,6 +693,7 @@ _FONT = {
     "S": "011100010001110", "T": "111010010010010", "U": "101101101101111", "V": "101101101101010",
     "W": "101101111111101", "X": "101101010101101", "Y": "101101010010010", "Z": "111001010100111",
     " ": "000000000000000", "-": "000000111000000", "/": "001001010100100", "?": "111001010000010",
+    "~": "000011110000000",
 }
 _UNKNOWN_GLYPH = "111111111111111"
 
@@ -728,7 +807,7 @@ def next_frame(clear_after=CLEAR_AFTER_EMPTY):
       Single runs (--once) pass 1: they have no later poll to confirm with.
     """
     try:
-        etas_by_no, source = fetch_etas(CONFIG["BUS_STOP_CODE"])
+        (etas_by_no, timetable), source = fetch_etas(CONFIG["BUS_STOP_CODE"])
     except (requests.RequestException, FetchError) as e:
         STATE["failures"] += 1
         STATE["empties"] = 0
@@ -748,7 +827,7 @@ def next_frame(clear_after=CLEAR_AFTER_EMPTY):
         return "clear", None, f"no scheduled buses (via {source})"
     STATE["empties"] = 0
 
-    frame = build_frame(etas_by_no)
+    frame = build_frame(etas_by_no, timetable)
     STATE["last"] = frame
     return "push", frame, f"via {source}"
 
@@ -769,6 +848,20 @@ def run_once(dry_run=False, clear_after=CLEAR_AFTER_EMPTY):
     return frame
 
 
+def ping_healthcheck():
+    """Tell the uptime monitor (if HEALTHCHECK_URL is set) that this cycle was good.
+
+    A bare GET: no LTA key, no stop code. Failures only log a warning, without
+    the URL (requests' messages contain it)."""
+    url = CONFIG["HEALTHCHECK_URL"]
+    if not url:
+        return
+    try:
+        requests.get(url, timeout=HEALTHCHECK_TIMEOUT).raise_for_status()
+    except requests.RequestException as e:
+        warn(f"healthcheck ping failed: {type(e).__name__}")
+
+
 def _raise_keyboard_interrupt(signum, frame):
     raise KeyboardInterrupt
 
@@ -783,12 +876,15 @@ def poll_forever():
                 reset_state()
                 log("quiet hours - clocks cleared, pausing fetches")
                 quiet = True
+            in_background("healthcheck", ping_healthcheck)  # paused on purpose, not down
         else:
             if quiet:
                 log("quiet hours over - resuming")
                 quiet = False
             try:
                 run_once()
+                if not STATE["failures"]:
+                    in_background("healthcheck", ping_healthcheck)
             except Exception as e:  # noqa: BLE001 - keep the daemon alive no matter what
                 warn(f"unexpected error in poll cycle: {e!r}")
 
@@ -814,8 +910,9 @@ def parse_args(argv=None):
 
 
 def describe_config():
-    """The settings with the LTA key reduced to set/unset."""
-    shown = {k: v for k, v in CONFIG.items() if k != "LTA_ACCOUNT_KEY"}
+    """The settings with the LTA key and healthcheck URL reduced to set/unset."""
+    shown = {k: v for k, v in CONFIG.items() if k not in ("LTA_ACCOUNT_KEY", "HEALTHCHECK_URL")}
+    shown["HEALTHCHECK_URL"] = "set" if CONFIG["HEALTHCHECK_URL"] else "not set"
     shown["LTA_ACCOUNT_KEY"] = "set" if CONFIG["LTA_ACCOUNT_KEY"] else "not set (arrivelah only)"
     lines = [f"{k} = {v}" for k, v in shown.items()]
     lines += [f"clock {ip} = {kind}" + (" (experimental)" if kind == "ulanzi_tc002" else "") for ip, kind in CLOCKS.items()]
@@ -846,6 +943,8 @@ def main(argv=None):
     ensure_awtrix_icon()
     if args.once:
         run_once(clear_after=1)
+        if not STATE["failures"]:
+            ping_healthcheck()
         return
     # launchd / pm2 stop us with SIGTERM: treat it like Ctrl-C so the
     # clocks get cleared instead of being left showing stale times.

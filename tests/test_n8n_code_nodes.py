@@ -65,7 +65,7 @@ LTA_CASES = [
 @pytest.mark.parametrize("data", LTA_CASES)
 def test_normalize_lta_matches_python_on_odd_input(wf, data):
     js = run(code(wf, "Normalize LTA"), data)["result"][0]["json"]["etasByNo"]
-    assert js == bf.parse_lta(data)
+    assert js == bf.parse_lta(data)[0]
     assert all(isinstance(v, list) for v in js.values())  # never NaN
 
 
@@ -78,8 +78,26 @@ def test_normalize_lta_reads_later_buses_like_python(wf):
         {"ServiceNo": "136", "NextBus": {"EstimatedArrival": ""}, "NextBus2": {"EstimatedArrival": soon(20)}},
     ]}
     js = run(code(wf, "Normalize LTA"), data)["result"][0]["json"]["etasByNo"]
-    assert labels(js) == labels(bf.parse_lta(data)) == {"102": "102 8/13", "136": "136 ARR"}
+    assert labels(js) == labels(bf.parse_lta(data)[0]) == {"102": "102 8/13", "136": "136 ARR"}
     assert [len(v) for v in js.values()] == [3, 1]
+
+
+@needs_node
+@pytest.mark.parametrize("first, second, marked", [
+    ("0", "1", True), (0, 1, True), ("1", "0", False), (1, 0, False), (None, "0", False), ("", "0", False),
+])
+def test_normalize_lta_reports_timetable_only_like_python(wf, first, second, marked):
+    data = {"Services": [{"ServiceNo": "102", "NextBus": {"EstimatedArrival": soon(430), "Monitored": first},
+                          "NextBus2": {"EstimatedArrival": soon(730), "Monitored": second}}]}
+    js = run(code(wf, "Normalize LTA"), data)["result"][0]["json"]["timetable"]
+    assert set(js) == bf.parse_lta(data)[1] == ({"102"} if marked else set())
+
+
+@needs_node
+def test_normalize_lta_repeated_service_drops_the_old_marker(wf):
+    data = {"Services": [{"ServiceNo": "136", "NextBus": {"EstimatedArrival": soon(s), "Monitored": m}}
+                         for s, m in ((240, "0"), (530, "1"))]}
+    assert run(code(wf, "Normalize LTA"), data)["result"][0]["json"]["timetable"] == []
 
 
 ARRIVELAH_CASES = [
@@ -90,14 +108,18 @@ ARRIVELAH_CASES = [
     {"services": [{"no": "102", "next": {"duration_ms": -60_000}}, {"no": "136", "next": {"duration_ms": 149_999}}]},
     {"services": [{"no": "102", "next": None, "next2": {"duration_ms": 605_000}, "next3": {"duration_ms": 1_200_000}},
                   {"no": "136", "next": {"duration_ms": 60_400}, "subsequent": {"duration_ms": 1}}]},
+    {"services": [{"no": "102", "next": {"duration_ms": 90_000, "monitored": 0}},
+                  {"no": "136", "next": {"duration_ms": 90_000, "monitored": 1}, "next2": {"duration_ms": 1, "monitored": 0}}]},
+    {"services": [{"no": "136", "next": {"duration_ms": 90_000, "monitored": 0}},  # repeated: the last row wins
+                  {"no": "136", "next": {"duration_ms": 540_000, "monitored": 1}}]},
 ]
 
 
 @needs_node
 @pytest.mark.parametrize("data", ARRIVELAH_CASES)
 def test_normalize_arrivelah_matches_python(wf, data):
-    js = run(code(wf, "Normalize Arrivelah"), data)["result"][0]["json"]["etasByNo"]
-    assert js == bf.parse_arrivelah(data)
+    js = run(code(wf, "Normalize Arrivelah"), data)["result"][0]["json"]
+    assert (js["etasByNo"], set(js["timetable"])) == bf.parse_arrivelah(data)
 
 
 FRAME_CASES = [
@@ -120,6 +142,15 @@ def test_build_lines_matches_python(wf, etas):
     assert {k: js[k] for k in ("lines", "colors", "color")} == py
     assert out["state"]["failures"] == 0
     assert out["state"]["last"] == py
+
+
+@needs_node
+def test_build_lines_marks_timetable_times_like_python(wf):
+    bf.configure({"CLOCKS": "10.0.0.1=awtrix", "SERVICES": "102,136"})
+    etas = {"102": [240, 700], "136": [500]}
+    for timetable in (["102"], ["136"], ["102", "136"], []):
+        out = run(code(wf, "Build Lines"), {"etasByNo": etas, "timetable": timetable, "source": "lta"})
+        assert out["result"][0]["json"]["lines"] == bf.build_frame(etas, timetable)["lines"]
 
 
 @needs_node
@@ -200,11 +231,12 @@ def worst_case_seconds(node):
 
 def test_worst_case_run_ends_before_the_next_trigger(wf):
     # Every request on the longest path timing out (n8n runs the branches one
-    # after another): LTA, arrivelah with its retry, then both clock pushes. It
+    # after another): LTA, arrivelah with its retry, then both clock pushes and the healthcheck ping. It
     # has to fit the execution timeout, which has to fit the trigger interval,
     # so runs can't overlap.
     n = nodes(wf)
-    path = ["Fetch LTA Bus Arrival", "Fetch Arrivelah (fallback)", "Push to Clock (AWTRIX)", "Push to Clock 2 (TC002)"]
+    path = ["Fetch LTA Bus Arrival", "Fetch Arrivelah (fallback)", "Push to Clock (AWTRIX)", "Push to Clock 2 (TC002)",
+            "Ping Healthcheck"]
     worst = sum(worst_case_seconds(n[name]) for name in path)
     timeout = wf["settings"]["executionTimeout"]
     interval = n["Every 30s"]["parameters"]["rule"]["interval"][0]["secondsInterval"]
@@ -237,6 +269,20 @@ def test_arrivelah_fallback_is_switchable(wf):
     assert [c["node"] for c in off] == ["Stale State"]
     config = nodes(wf)["Config (edit per location)"]["parameters"]["assignments"]["assignments"]
     assert {a["name"]: a["value"] for a in config}["ARRIVELAH_FALLBACK"] == "true"
+
+
+def test_healthcheck_is_optional_and_only_on_the_success_path(wf):
+    conn = wf["connections"]
+    feeders = {(src, i) for src, c in conn.items() for i, out in enumerate(c["main"])
+               for t in out if t["node"] == "Healthcheck On?"}
+    assert feeders == {("Normalize LTA", 0), ("Normalize Arrivelah", 0)}
+    assert [[c["node"] for c in out] for out in conn["Healthcheck On?"]["main"]] == [["Ping Healthcheck"]]
+    config = nodes(wf)["Config (edit per location)"]["parameters"]["assignments"]["assignments"]
+    assert {a["name"]: a["value"] for a in config}["HEALTHCHECK_URL"] == ""
+    ping = nodes(wf)["Ping Healthcheck"]
+    assert ping["onError"] == "continueRegularOutput"  # a dead monitor doesn't fail the run
+    # n8n runs branches top to bottom, so the clocks are pushed before the ping
+    assert nodes(wf)["Healthcheck On?"]["position"][1] > nodes(wf)["Build Lines"]["position"][1]
 
 
 def test_clock_pushes_and_clears_never_stop_the_run(wf):
